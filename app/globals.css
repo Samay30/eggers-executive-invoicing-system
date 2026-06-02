@@ -1,0 +1,56 @@
+/* app/globals.css */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --navy:     #1E2761;
+  --blue:     #1E4D8C;
+  --blue-lt:  #EDF2FA;
+  --blue-mid: #3A72C2;
+  --gray:     #A8AAAE;
+  --gray-dk:  #6B6F78;
+  --border:   #E4E6EA;
+  --bg:       #F7F8FA;
+  --text:     #1A1D23;
+  --text-md:  #4A4E58;
+  --green:    #1A7F5A;
+  --green-lt: #E8F5F0;
+  --amber:    #B45309;
+  --amber-lt: #FEF3C7;
+  --red:      #B91C1C;
+  --red-lt:   #FEE2E2;
+
+  --font-sans: var(--font-dm-sans), system-ui, sans-serif;
+  --font-mono: var(--font-dm-mono), 'Courier New', monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  height: 100%;
+  font-family: var(--font-sans);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar        { width: 4px; height: 4px; }
+::-webkit-scrollbar-track  { background: transparent; }
+::-webkit-scrollbar-thumb  { background: var(--border); border-radius: 10px; }
+
+/* Focus visible */
+:focus-visible {
+  outline: 2px solid var(--blue-mid);
+  outline-offset: 2px;
+}
