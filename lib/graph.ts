@@ -394,3 +394,39 @@ function columnLetter(n: number): string {
   }
   return s || 'A';
 }
+
+// ── Loxo draft store (JSON file in OneDrive) ──────────────────────────
+// Stores pending Loxo-sourced invoice drafts at:
+//   EES Placements / _log / loxo_drafts.json
+// Separate from the approval log — these are pre-filled drafts waiting
+// for a recruiter to review and submit.
+
+const LOXO_DRAFTS_FILE = 'loxo_drafts.json';
+
+function buildLoxoDraftsEndpoint(): string {
+  const path = `EES Placements/${LOG_FOLDER_NAME}/${LOXO_DRAFTS_FILE}`;
+  return `${buildDriveBaseEndpoint()}/root:/${encodeURI(path)}`;
+}
+
+export async function readLoxoDrafts(): Promise<unknown[]> {
+  const token    = await getAccessToken();
+  const endpoint = `${buildLoxoDraftsEndpoint()}:/content`;
+  const res = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) return [];
+  if (!res.ok) { const e = await res.text(); throw new Error(`Failed to read loxo_drafts: ${e}`); }
+  const text = await res.text();
+  if (!text.trim()) return [];
+  try { const p = JSON.parse(text); return Array.isArray(p) ? p : []; }
+  catch { return []; }
+}
+
+export async function writeLoxoDrafts(drafts: unknown[]): Promise<void> {
+  const token    = await getAccessToken();
+  const endpoint = `${buildLoxoDraftsEndpoint()}:/content`;
+  const res = await fetch(endpoint, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(drafts, null, 2),
+  });
+  if (!res.ok) { const e = await res.text(); throw new Error(`Failed to write loxo_drafts: ${e}`); }
+}
