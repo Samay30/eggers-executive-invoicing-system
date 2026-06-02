@@ -1,6 +1,12 @@
 // lib/emailBuilder.ts
 // Builds the candidate-placement invoice email body, subject, and
 // recipient lists from a PlacementInvoice.
+//
+// EMAIL ROUTING — INTERNAL ONLY:
+//   TO:  aaron@eggersexecutivesearch.com  (Aaron Rider)
+//   CC:  jason@eggersexecutivesearch.com  (Jason Eggers)
+//   CC:  the recruiter(s) on the placement
+//   NO external emails — AP contact, hiring officials, bank contacts are NOT emailed
 
 import {
   PlacementInvoice,
@@ -8,17 +14,16 @@ import {
   RecruiterCommission,
 } from './types';
 
-// ── Hardcoded defaults ───────────────────────────────────────────────
-export const DEFAULT_CC_RECIPIENTS = [
+// ── Internal recipients (always included) ───────────────────────────
+const TO_RECIPIENT  = { email: 'aaron@eggersexecutivesearch.com',  name: 'Aaron Rider (Managing Partner)' };
+const CC_RECIPIENTS = [
   { email: 'jason@eggersexecutivesearch.com', name: 'Jason Eggers (Owner/President)' },
-  { email: 'aaron@eggersexecutivesearch.com', name: 'Aaron Rider (Managing Partner)' },
-  { email: 'adrianr@eggersesearch.com',       name: 'Adrian Ridder (Approver)' },
 ];
 
-// Emails that are always included as defaults — used for dedup logic
-const DEFAULT_EMAILS = new Set(
-  DEFAULT_CC_RECIPIENTS.map((d) => d.email.trim().toLowerCase())
-);
+const INTERNAL_EMAILS = new Set([
+  TO_RECIPIENT.email.toLowerCase(),
+  ...CC_RECIPIENTS.map((r) => r.email.toLowerCase()),
+]);
 
 // ── Formatting helpers ───────────────────────────────────────────────
 export function formatCurrency(amount: number): string {
@@ -29,7 +34,6 @@ export function formatCurrency(amount: number): string {
   return `${sign}$${withCommas}`;
 }
 
-/** Format a percentage value, dropping trailing zeros (5 → "5%", 12.5 → "12.5%"). */
 export function formatPercent(value: number): string {
   if (!Number.isFinite(value)) return '0%';
   const rounded = Math.round(value * 100) / 100;
@@ -59,7 +63,7 @@ function nl2br(s: string): string {
 // ── Subject line ─────────────────────────────────────────────────────
 export function buildSubject(inv: PlacementInvoice): string {
   const parts = [
-    'EES Placement Invoice Approved',
+    'EES Placement Invoice',
     inv.candidateFullName || 'Candidate',
     inv.newPosition       || 'Position',
     inv.institutionName   || 'Bank',
@@ -67,45 +71,37 @@ export function buildSubject(inv: PlacementInvoice): string {
   return parts.join(' - ');
 }
 
-// ── Recipient routing ────────────────────────────────────────────────
+// ── Recipient routing — INTERNAL ONLY ────────────────────────────────
+// TO:  Aaron
+// CC:  Jason + recruiter(s) from the placement
+// No external emails (no AP contact, no hiring officials, no bank contacts)
 export function buildRecipientList(inv: PlacementInvoice): RecipientEntry[] {
   const entries: RecipientEntry[] = [];
 
-  if (inv.apContact.email) {
-    entries.push({
-      email:     inv.apContact.email,
-      name:      inv.apContact.name,
-      role:      'to_ap',
-      removable: false,
-    });
+  // TO — Aaron
+  entries.push({
+    email:     TO_RECIPIENT.email,
+    name:      TO_RECIPIENT.name,
+    role:      'to_ap',       // reusing 'to_ap' role as the primary TO slot
+    removable: false,
+  });
+
+  // CC — Jason (and any other fixed internal CCs)
+  for (const r of CC_RECIPIENTS) {
+    entries.push({ email: r.email, name: r.name, role: 'cc_default', removable: false });
   }
 
-  for (const d of DEFAULT_CC_RECIPIENTS) {
-    entries.push({ email: d.email, name: d.name, role: 'cc_default', removable: false });
-  }
-
+  // CC — recruiter(s) on this placement (skip if already an internal email)
   for (const r of inv.recruiters) {
     if (r.email) {
       const key = r.email.trim().toLowerCase();
-      // Skip if this recruiter is already a default CC recipient (Jason, Aaron, Adrian)
-      // — they are already included above, no need to add a duplicate cc_recruiter entry
-      if (!DEFAULT_EMAILS.has(key)) {
-        entries.push({ email: r.email, name: r.name, role: 'cc_recruiter', removable: true });
+      if (!INTERNAL_EMAILS.has(key)) {
+        entries.push({ email: r.email, name: r.name, role: 'cc_recruiter', removable: false });
       }
     }
   }
 
-  for (const h of inv.hiringOfficials) {
-    if (h.email) {
-      entries.push({
-        email:     h.email,
-        name:      h.name + (h.position ? ` (${h.position})` : ''),
-        role:      'cc_hiring',
-        removable: true,
-      });
-    }
-  }
-
+  // Deduplicate
   const seen = new Set<string>();
   return entries.filter((e) => {
     const key = e.email.trim().toLowerCase();
@@ -133,12 +129,10 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
   const bankName   = esc(inv.institutionName   || '[Bank]');
   const market     = esc(inv.bankLocationMarket || '[City, State]');
 
-  // Opening (no Dear/name)
   lines.push(
     `<p>Eggers Executive Search is pleased to submit this invoice for the successful placement of <strong>${candidate}</strong> as <strong>${position}</strong> with <strong>${bankName}</strong> in <strong>${market}</strong>.</p>`,
   );
 
-  // Banner
   lines.push(
     '<div style="border-top:2px solid #1F4F8A;border-bottom:2px solid #1F4F8A;padding:10px 0;margin:16px 0;text-align:center;font-family:Arial,sans-serif;">',
     '  <div style="font-size:14px;font-weight:bold;color:#1F4F8A;letter-spacing:1px;">EGGERS EXECUTIVE SEARCH</div>',
@@ -159,7 +153,7 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
     lines.push('</div>');
   }
 
-  // Commission percentages (if any)
+  // Commission percentages
   if (commissions && commissions.length > 0) {
     lines.push('<p style="margin:14px 0 4px 0;"><strong>RECRUITER COMMISSION:</strong></p>');
     lines.push('<table cellpadding="3" cellspacing="0" style="border-collapse:collapse;margin-left:18px;font-family:Arial,sans-serif;font-size:13px;">');
@@ -207,9 +201,7 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
       `  <tr><td style="color:#666;padding-right:14px;">Base Salary:</td><td>${formatCurrency(inv.contingent.baseSalary)}</td></tr>`,
     );
     if (inv.contingent.feeBasis === 'base_plus_bonus') {
-      lines.push(
-        `  <tr><td style="color:#666;padding-right:14px;">Year 1 Bonus:</td><td>${formatCurrency(inv.contingent.year1Bonus)}</td></tr>`,
-      );
+      lines.push(`  <tr><td style="color:#666;padding-right:14px;">Year 1 Bonus:</td><td>${formatCurrency(inv.contingent.year1Bonus)}</td></tr>`);
     }
     lines.push(
       `  <tr><td style="color:#666;padding-right:14px;"><strong>Total Compensation:</strong></td><td><strong>${formatCurrency(inv.contingent.totalCompensation)}</strong></td></tr>`,
@@ -226,18 +218,13 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
       `  </td></tr>`,
     );
     if (inv.retained.thisInvoicePayment) {
-      lines.push(
-        `  <tr><td style="color:#666;padding-right:14px;"><strong>This Invoice Represents:</strong></td><td><strong>Payment ${inv.retained.thisInvoicePayment}</strong></td></tr>`,
-      );
+      lines.push(`  <tr><td style="color:#666;padding-right:14px;"><strong>This Invoice Represents:</strong></td><td><strong>Payment ${inv.retained.thisInvoicePayment}</strong></td></tr>`);
     }
   } else {
-    lines.push(
-      `  <tr><td colspan="2" style="color:#9F3232;">Contract type not specified</td></tr>`,
-    );
+    lines.push(`  <tr><td colspan="2" style="color:#9F3232;">Contract type not specified</td></tr>`);
   }
   lines.push('</table>');
 
-  // Total invoice amount banner
   const invoiceAmount = inv.contractType === 'contingent'
     ? inv.contingent.invoiceAmount
     : inv.contractType === 'retained'
@@ -251,13 +238,11 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
     '</div>',
   );
 
-  // Optional notes
   if (inv.notes && inv.notes.trim()) {
     lines.push('<p style="margin:14px 0 4px 0;"><strong>NOTES:</strong></p>');
     lines.push(`<p style="margin:0 0 12px 18px;">${nl2br(inv.notes.trim())}</p>`);
   }
 
-  // Closing — no remittance address, no "If you have any questions...", no "Thank you", no "Best regards"
   lines.push(
     '<p><strong>Eggers Executive Search</strong><br>',
     '<a href="https://www.eggersexecutivesearch.com" style="color:#1F4F8A;">www.eggersexecutivesearch.com</a></p>',
@@ -278,7 +263,6 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
   const bankName  = inv.institutionName   || '[Bank]';
   const market    = inv.bankLocationMarket || '[City, State]';
 
-  // No Dear/name greeting
   lines.push(
     `Eggers Executive Search is pleased to submit this invoice for the successful placement of ${candidate} as ${position} with ${bankName} in ${market}.`,
     '',
@@ -309,11 +293,9 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
     '',
     'CANDIDATE INFORMATION:',
     `  Candidate Name:        ${inv.candidateFullName || '—'}`,
-    '',
     `  Previous Institution:  ${inv.previousInstitution || '—'}`,
     `  Previous Position:     ${inv.previousPosition || '—'}`,
     `  Out of Building Date:  ${formatDate(inv.outOfBuildingDate) || '—'}`,
-    '',
     `  New Institution:       ${inv.institutionName || '—'}`,
     `  New Position:          ${inv.newPosition || '—'}`,
     `  Location/Market:       ${inv.bankLocationMarket || '—'}`,
@@ -370,7 +352,6 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
     lines.push('', 'NOTES:', `  ${inv.notes.trim()}`);
   }
 
-  // No remittance address, no closing boilerplate
   lines.push(
     '',
     'Eggers Executive Search',

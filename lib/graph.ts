@@ -395,11 +395,9 @@ function columnLetter(n: number): string {
   return s || 'A';
 }
 
-// ── Loxo draft store (JSON file in OneDrive) ──────────────────────────
-// Stores pending Loxo-sourced invoice drafts at:
-//   EES Placements / _log / loxo_drafts.json
-// Separate from the approval log — these are pre-filled drafts waiting
-// for a recruiter to review and submit.
+// ── Loxo draft store ──────────────────────────────────────────────────
+// Saves pending Loxo-sourced invoice drafts to:
+//   EES Placements/_log/loxo_drafts.json
 
 const LOXO_DRAFTS_FILE = 'loxo_drafts.json';
 

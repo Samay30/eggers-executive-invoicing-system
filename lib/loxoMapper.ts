@@ -1,28 +1,13 @@
 // lib/loxoMapper.ts
-// Converts raw Loxo API responses (placement + job + person + company)
-// into the PlacementInvoice type used by the rest of the EES system.
+// Maps raw Loxo API responses → PlacementInvoice
 //
-// ── Custom field slugs ────────────────────────────────────────────────
-// Run GET /api/loxo/fields to see the exact slugs in your Loxo account.
-// Update the SLUG_* constants below to match what your account uses.
-//
-// Common slug examples:
-//   contract_type       → "Contingent" or "Retained"
-//   fee_percentage      → e.g. 28 (number)
-//   fee_basis           → "Base Only" or "Base + Year 1 Bonus"
-//   out_of_building_date → "2025-04-15" (string)
-//   first_time_client   → true/false (boolean)
+// After deploying, visit /api/loxo/fields to see your exact custom field slugs
+// and update the SLUG_* constants below to match.
 
-import {
-  LoxoPlacement,
-  LoxoJob,
-  LoxoPerson,
-  LoxoCompany,
-  customField,
-} from './loxo';
+import { LoxoPlacement, LoxoJob, LoxoPerson, LoxoCompany, customField } from './loxo';
 import { PlacementInvoice, emptyInvoice, ContractType, FeeBasis } from './types';
 
-// ── UPDATE THESE after running /api/loxo/fields ───────────────────────
+// ── UPDATE THESE after visiting /api/loxo/fields ─────────────────────
 const SLUG_CONTRACT_TYPE        = 'contract_type';
 const SLUG_FEE_PERCENTAGE       = 'fee_percentage';
 const SLUG_FEE_BASIS            = 'fee_basis';
@@ -39,31 +24,28 @@ export function mapLoxoToInvoice(
   const inv = emptyInvoice();
   const df  = placement.dynamic_fields;
 
-  // ── Recruiters (from job.job_owners) ─────────────────────────────
+  // Recruiters — from job.job_owners
   inv.recruiters = (job.job_owners ?? []).slice(0, 3).map((u) => ({
     name:  u.name  ?? '',
     email: u.email ?? '',
   }));
 
-  // ── Client / bank (from company) ─────────────────────────────────
+  // Client / bank
   inv.institutionName = company.name ?? '';
   inv.bankHoldingName = company.parent_company_name ?? '';
 
   const addr = company.company_addresses?.[0];
   inv.headquarters = {
     mailingAddress: addr?.address_1 ?? '',
-    cityStateZip:   addr
-      ? `${addr.city ?? ''}, ${addr.state ?? ''} ${addr.zip ?? ''}`.trim()
-      : '',
-    phone: company.company_phones?.[0]?.number ?? '',
+    cityStateZip:   addr ? `${addr.city ?? ''}, ${addr.state ?? ''} ${addr.zip ?? ''}`.trim() : '',
+    phone:          company.company_phones?.[0]?.number ?? '',
   };
 
-  // ── First-time client ─────────────────────────────────────────────
   inv.firstTimeClient =
     placement.first_time_client ??
     (customField<boolean>(df, SLUG_FIRST_TIME_CLIENT, false) as boolean);
 
-  // ── AP contact — find the billing/AP person in company.company_people ─
+  // AP contact — find billing/AP person in company_people
   const apPerson = findApContact(company.company_people ?? []);
   inv.apContact = {
     name:     apPerson?.name     ?? '',
@@ -72,7 +54,7 @@ export function mapLoxoToInvoice(
     phone:    apPerson?.phone    ?? '',
   };
 
-  // ── Hiring officials (from job.job_contacts) ──────────────────────
+  // Hiring officials — NOT emailed, just stored for reference
   inv.hiringOfficials = (job.job_contacts ?? []).slice(0, 5).map((c) => ({
     name:     c.name  ?? '',
     position: c.title ?? '',
@@ -80,7 +62,7 @@ export function mapLoxoToInvoice(
     phone:    c.phone ?? '',
   }));
 
-  // ── Candidate info ────────────────────────────────────────────────
+  // Candidate
   inv.candidateFullName =
     person.full_name ??
     `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim();
@@ -90,25 +72,22 @@ export function mapLoxoToInvoice(
   inv.previousInstitution = prevProfile?.company_name ?? '';
   inv.previousPosition    = prevProfile?.title        ?? '';
 
-  inv.officialStartDate =
-    toIso(placement.start_date) ?? '';
-
+  inv.officialStartDate = toIso(placement.start_date) ?? '';
   inv.outOfBuildingDate =
     toIso(placement.out_of_building_date) ??
     toIso(customField<string>(df, SLUG_OUT_OF_BUILDING_DATE, '')) ??
     '';
 
-  inv.newPosition            = job.title           ?? '';
-  inv.bankLocationMarket     = job.location         ?? '';
-  inv.specificBranchLocation = job.office_location  ?? '';
+  inv.newPosition            = job.title          ?? '';
+  inv.bankLocationMarket     = job.location        ?? '';
+  inv.specificBranchLocation = job.office_location ?? '';
+  inv.notes                  = placement.notes     ?? '';
 
-  inv.notes = placement.notes ?? '';
-
-  // ── Compensation ──────────────────────────────────────────────────
+  // Compensation
   const contractTypeRaw = customField<string>(df, SLUG_CONTRACT_TYPE, '').toLowerCase();
   let contractType: ContractType = '';
-  if (contractTypeRaw.includes('contingent')) contractType = 'contingent';
-  else if (contractTypeRaw.includes('retain'))   contractType = 'retained';
+  if (contractTypeRaw.includes('contingent'))  contractType = 'contingent';
+  else if (contractTypeRaw.includes('retain')) contractType = 'retained';
   inv.contractType = contractType;
 
   const feePct      = Number(customField(df, SLUG_FEE_PERCENTAGE, 0));
@@ -118,8 +97,8 @@ export function mapLoxoToInvoice(
     : feeBasisRaw.includes('base') ? 'base_only'
     : '';
 
-  const baseSalary = placement.salary  ?? 0;
-  const year1Bonus = placement.bonus   ?? 0;
+  const baseSalary = placement.salary ?? 0;
+  const year1Bonus = placement.bonus  ?? 0;
   const totalComp  = feeBasis === 'base_plus_bonus' ? baseSalary + year1Bonus : baseSalary;
   const invoiceAmt = totalComp * (feePct / 100);
 
@@ -128,21 +107,13 @@ export function mapLoxoToInvoice(
     contractFeePercent: feePct,
     baseSalary,
     year1Bonus,
-    totalCompensation: totalComp,
-    invoiceAmount: Math.round(invoiceAmt * 100) / 100,
+    totalCompensation:  totalComp,
+    invoiceAmount:      Math.round(invoiceAmt * 100) / 100,
   };
-
-  // Retained fields stay as zero defaults unless contract type is retained
-  // (retained fee data lives in custom fields — add slugs as needed)
 
   return inv;
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────
-
-/** Find the AP/billing contact in company_people.
- *  Prefers anyone whose title contains "billing", "payable", or "AP".
- *  Falls back to the first contact. */
 function findApContact(people: NonNullable<LoxoCompany['company_people']>[number][]) {
   return (
     people.find((p) => /billing|payable|^ap\b/i.test(p.title ?? '')) ??
@@ -150,7 +121,6 @@ function findApContact(people: NonNullable<LoxoCompany['company_people']>[number
   );
 }
 
-/** Convert Loxo date strings (various formats) to ISO YYYY-MM-DD or undefined. */
 function toIso(s?: string): string | undefined {
   if (!s) return undefined;
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
