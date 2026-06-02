@@ -103,3 +103,35 @@ export function customField<T>(
   const f = fields.find((x) => x.slug === slugOrName || x.name === slugOrName);
   return f?.value != null ? (f.value as unknown as T) : defaultValue;
 }
+
+// ── List all placements (page-based pagination) ───────────────────────
+// Fast — returns summary info only, no detail calls.
+// Pass page=1,2,3... and per_page (max 100) to paginate.
+export interface LoxoPlacementListItem {
+  id:          number;
+  job_id?:     number;
+  person_id?:  number;
+  start_date?: string;
+  salary?:     number;
+  status?:     string;
+  created_at?: string;
+  person?:     { id?: number; name?: string; full_name?: string };
+  job?:        { id?: number; title?: string; company?: { name?: string } };
+  company?:    { name?: string };
+}
+
+export async function listPlacements(
+  page = 1,
+  perPage = 50
+): Promise<{ placements: LoxoPlacementListItem[]; total: number }> {
+  const data = await loxoGet<Record<string, unknown>>(
+    `placements?page=${page}&per_page=${perPage}`
+  );
+  const list: LoxoPlacementListItem[] =
+    (data.placements as LoxoPlacementListItem[]) ??
+    (data.data       as LoxoPlacementListItem[]) ??
+    (data.results    as LoxoPlacementListItem[]) ??
+    [];
+  const total = (data.total as number) ?? (data.total_count as number) ?? list.length;
+  return { placements: list, total };
+}

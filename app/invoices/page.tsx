@@ -1,7 +1,7 @@
 'use client';
 
 // app/invoices/page.tsx
-// Submitters (Aaron/Jason): upload or pick Loxo draft → review → submit
+// Submitters (Aaron/Jason): upload or pick Loxo placement → review → submit
 // Approver (Adrian): review → approve and send
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
@@ -24,7 +24,9 @@ import Toast from '@/components/ui/Toast';
 import Modal from '@/components/ui/Modal';
 import emailjs from '@emailjs/browser';
 
-// ── Loxo draft type ───────────────────────────────────────────────────
+// ── Types ─────────────────────────────────────────────────────────────
+
+// A draft saved to OneDrive via webhook (new placements auto-pushed in)
 interface LoxoDraft {
   id:                string;
   placementId:       number;
@@ -36,6 +38,20 @@ interface LoxoDraft {
   officialStartDate: string;
   invoiceAmount:     number;
   invoiceData:       Partial<PlacementInvoice>;
+}
+
+// A placement fetched live from Loxo's list endpoint (historical)
+interface LoxoPlacementSummary {
+  id:              number;
+  jobId?:          number;
+  personId?:       number;
+  candidateName:   string;
+  institutionName: string;
+  jobTitle:        string;
+  startDate:       string;
+  salary:          number;
+  status:          string;
+  createdAt:       string;
 }
 
 // ── Calendar invite generator ─────────────────────────────────────────
@@ -53,9 +69,9 @@ function generateAndDownloadICS(invoice: PlacementInvoice, invoiceAmount: number
     parseInt(startDate.slice(4, 6)) - 1,
     parseInt(startDate.slice(6, 8)) + 1
   );
-  const endDate = `${endDateObj.getFullYear()}${String(endDateObj.getMonth() + 1).padStart(2, '0')}${String(endDateObj.getDate()).padStart(2, '0')}`;
-  const now     = toICSTimestamp(new Date());
-  const uid     = `ees-placement-${invoice.id}-${Date.now()}@eggersesearch.com`;
+  const endDate   = `${endDateObj.getFullYear()}${String(endDateObj.getMonth() + 1).padStart(2, '0')}${String(endDateObj.getDate()).padStart(2, '0')}`;
+  const now       = toICSTimestamp(new Date());
+  const uid       = `ees-placement-${invoice.id}-${Date.now()}@eggersesearch.com`;
   const candidate = invoice.candidateFullName || 'Candidate';
   const bank      = invoice.institutionName   || 'Bank';
   const amountStr = invoiceAmount > 0 ? `$${Math.round(invoiceAmount).toLocaleString()}` : '';
@@ -87,9 +103,7 @@ function generateAndDownloadICS(invoice: PlacementInvoice, invoiceAmount: number
   const a    = document.createElement('a');
   a.href = url;
   a.download = `EES_${candidate.replace(/\s+/g, '_')}_${startDate}.ics`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
 
@@ -129,9 +143,7 @@ function StatusBadge({ status }: { status: string }) {
 }
 
 // ── Commission editor ─────────────────────────────────────────────────
-function CommissionEditor({
-  recruiters, commissions, onChange, readOnly,
-}: {
+function CommissionEditor({ recruiters, commissions, onChange, readOnly }: {
   recruiters: { name: string }[];
   commissions: RecruiterCommission[];
   onChange: (c: RecruiterCommission[]) => void;
@@ -199,10 +211,25 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [activeOneDriveId, setActiveOneDriveId] = useState<string | null>(null);
   const [fetchingFile, setFetchingFile]         = useState(false);
 
-  // Loxo drafts
-  const [loxoDrafts, setLoxoDrafts]             = useState<LoxoDraft[]>([]);
+  // Loxo webhook drafts (new placements auto-pushed in)
+  const [loxoDrafts, setLoxoDrafts]               = useState<LoxoDraft[]>([]);
   const [loxoDraftsLoading, setLoxoDraftsLoading] = useState(false);
-  const [activeLoxoId, setActiveLoxoId]         = useState<string | null>(null);
+  const [activeLoxoId, setActiveLoxoId]           = useState<string | null>(null);
+
+  // Loxo historical placements (fetched from Loxo API on load)
+  const [loxoPlacements, setLoxoPlacements]           = useState<LoxoPlacementSummary[]>([]);
+  const [loxoPlacementsLoading, setLoxoPlacementsLoading] = useState(false);
+  const [loxoPlacementsError, setLoxoPlacementsError]     = useState<string | null>(null);
+  const [loxoPage, setLoxoPage]                     = useState(1);
+  const [loxoTotal, setLoxoTotal]                   = useState(0);
+  const [activeLoxoPlacementId, setActiveLoxoPlacementId] = useState<number | null>(null);
+  const [loadingLoxoDetail, setLoadingLoxoDetail]   = useState(false);
+  // Track which placement IDs already have a saved draft (to show status)
+  const draftsByPlacementId = useMemo(() => {
+    const map = new Map<number, LoxoDraft>();
+    loxoDrafts.forEach((d) => map.set(d.placementId, d));
+    return map;
+  }, [loxoDrafts]);
 
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const logByFileId = useMemo(() => indexByFileId(logEntries), [logEntries]);
@@ -234,7 +261,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   }, []);
   useEffect(() => { if (hydrated) saveInvoices(invoices); }, [invoices, hydrated]);
 
-  // ── Reset commissions when active invoice changes ─────────────────
+  // ── Sync commissions when active invoice changes ──────────────────
   useEffect(() => {
     if ((activeInvoice as any)?.overrideHtml) {
       userHasEdited.current = true;
@@ -275,7 +302,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     setOneDriveLoading(true); setOneDriveError(null);
     try {
       const res = await fetch('/api/onedrive/list', { cache: 'no-store' });
-      if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error || `Failed (${res.status})`); }
+      if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `Failed (${res.status})`); }
       const data = await res.json();
       setOneDriveFiles(Array.isArray(data.files) ? data.files : []);
     } catch (err) {
@@ -291,8 +318,30 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.drafts)) setLoxoDrafts(data.drafts);
-    } catch { /* silently ignore — loxo may not be configured yet */ }
+    } catch { /* silently ignore */ }
     finally { setLoxoDraftsLoading(false); }
+  }, []);
+
+  // Fetch historical placements from Loxo — lightweight list, no detail calls
+  const loadLoxoPlacements = useCallback(async (page = 1) => {
+    setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
+    try {
+      const res = await fetch(`/api/loxo/placements?page=${page}&per_page=50`, { cache: 'no-store' });
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({}));
+        throw new Error(e.error || `Failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (Array.isArray(data.placements)) {
+        setLoxoPlacements((prev) =>
+          page === 1 ? data.placements : [...prev, ...data.placements]
+        );
+        setLoxoTotal(data.total ?? data.placements.length);
+        setLoxoPage(page);
+      }
+    } catch (err) {
+      setLoxoPlacementsError(err instanceof Error ? err.message : 'Could not load Loxo placements');
+    } finally { setLoxoPlacementsLoading(false); }
   }, []);
 
   const loadLog = useCallback(async () => {
@@ -307,16 +356,15 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   useEffect(() => {
     loadOneDriveFiles();
     loadLoxoDrafts();
+    loadLoxoPlacements(1);
     loadLog();
-  }, [loadOneDriveFiles, loadLoxoDrafts, loadLog]);
+  }, [loadOneDriveFiles, loadLoxoDrafts, loadLoxoPlacements, loadLog]);
 
   const appendLogEntry = useCallback(async (entry: LogEntry) => {
     setLogEntries((prev) => [...prev, entry]);
     try {
       const res = await fetch('/api/log', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(entry),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(entry),
       });
       if (!res.ok) throw new Error(`log write failed (${res.status})`);
     } catch (err) {
@@ -325,65 +373,125 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     }
   }, []);
 
-  // ── Selection handlers ────────────────────────────────────────────
+  // ── Selection helpers ─────────────────────────────────────────────
+  function clearActiveSource() {
+    setActiveId(''); setActiveOneDriveId(null);
+    setActiveLoxoId(null); setActiveLoxoPlacementId(null);
+    setIsEditingPreview(false); userHasEdited.current = false;
+  }
+
   const handleLocalSelect = useCallback((id: string) => {
+    clearActiveSource();
     const inv = invoices.find((i) => i.id === id) || null;
-    setActiveId(id);
-    setActiveOneDriveId(null);
-    setActiveLoxoId(null);
-    setActiveInvoice(inv);
-    setIsEditingPreview(false);
+    setActiveId(id); setActiveInvoice(inv);
   }, [invoices]);
 
   const handleOneDriveSelect = useCallback(async (file: OneDriveFile) => {
-    setActiveOneDriveId(file.id);
-    setActiveId('');
-    setActiveLoxoId(null);
-    setFetchingFile(true);
-    setActiveInvoice(null);
-    setIsEditingPreview(false);
+    clearActiveSource();
+    setActiveOneDriveId(file.id); setFetchingFile(true); setActiveInvoice(null);
     try {
       const res = await fetch(`/api/onedrive/file?id=${encodeURIComponent(file.id)}`);
-      if (!res.ok) throw new Error(`Failed to fetch file (${res.status})`);
+      if (!res.ok) throw new Error(`Failed (${res.status})`);
       const json = await res.json();
-      if (!json.data) throw new Error('No file data returned from OneDrive');
+      if (!json.data) throw new Error('No file data returned');
       const binary = atob(json.data);
       const bytes  = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       const wb     = XLSX.read(bytes, { type: 'array' });
       const result = extractFromWorkbook(wb, file.name);
-      const inv: PlacementInvoice = { ...(result.invoice as PlacementInvoice), id: `od-${file.id}`, fileId: file.id };
-      setActiveInvoice(inv);
+      setActiveInvoice({ ...(result.invoice as PlacementInvoice), id: `od-${file.id}`, fileId: file.id });
       showToast(
         result.warnings.length > 0 ? `Extracted with ${result.warnings.length} warning(s)` : `Extracted (${Math.round(result.confidence * 100)}% confidence)`,
         result.warnings.length > 0 ? 'error' : 'success'
       );
-    } catch (err) {
-      console.error(err);
-      showToast('Could not load this OneDrive file', 'error');
-    } finally { setFetchingFile(false); }
+    } catch (err) { showToast('Could not load this file', 'error'); }
+    finally { setFetchingFile(false); }
   }, [showToast]);
 
-  // ── Loxo draft → load into preview ───────────────────────────────
-  const handleLoxoSelect = useCallback((draft: LoxoDraft) => {
+  // Load a Loxo webhook draft (already has invoiceData saved)
+  const handleLoxoDraftSelect = useCallback((draft: LoxoDraft) => {
+    clearActiveSource();
     setActiveLoxoId(draft.id);
-    setActiveId('');
-    setActiveOneDriveId(null);
-    setIsEditingPreview(false);
-    userHasEdited.current = false;
-
-    // Merge draft data into a full PlacementInvoice with safe defaults
     const base = emptyInvoice();
     const inv: PlacementInvoice = {
       ...base,
       ...(draft.invoiceData as PlacementInvoice),
-      id:       draft.id,
+      id: draft.id,
       fileName: `Loxo placement #${draft.placementId}`,
-      status:   draft.status === 'pending' ? 'draft' : draft.status as any,
+      status: draft.status === 'pending' ? 'draft' : draft.status as any,
     };
     setActiveInvoice(inv);
     showToast(`Loaded: ${draft.candidateFullName || 'Loxo draft'}`, 'success');
   }, [showToast]);
+
+  // Click a historical Loxo placement → fetch full detail on demand
+  const handleLoxoPlacementSelect = useCallback(async (placement: LoxoPlacementSummary) => {
+    // If we already have a draft for this placement, just load that
+    const existingDraft = draftsByPlacementId.get(placement.id);
+    if (existingDraft) {
+      handleLoxoDraftSelect(existingDraft);
+      return;
+    }
+
+    clearActiveSource();
+    setActiveLoxoPlacementId(placement.id);
+    setLoadingLoxoDetail(true);
+    setActiveInvoice(null);
+
+    try {
+      // Uses the existing /api/loxo/generate endpoint — fetches all 4 records
+      const res = await fetch(`/api/loxo/generate?placementId=${placement.id}`);
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({}));
+        throw new Error(e.error || `Failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (!data.invoiceData) throw new Error('No invoice data returned');
+
+      const base = emptyInvoice();
+      const inv: PlacementInvoice = {
+        ...base,
+        ...(data.invoiceData as PlacementInvoice),
+        id:       `loxo_${placement.id}`,
+        fileName: `Loxo placement #${placement.id}`,
+        status:   'draft',
+      };
+      setActiveInvoice(inv);
+
+      // Auto-save as a draft so it shows in the drafts section next time
+      const draft: LoxoDraft = {
+        id:                `loxo_${placement.id}`,
+        placementId:       placement.id,
+        status:            'pending',
+        createdAt:         new Date().toISOString(),
+        candidateFullName: inv.candidateFullName,
+        institutionName:   inv.institutionName,
+        recruiter:         inv.recruiters?.[0]?.name ?? '',
+        officialStartDate: inv.officialStartDate,
+        invoiceAmount:
+          inv.contractType === 'contingent' ? inv.contingent.invoiceAmount
+          : inv.contractType === 'retained'  ? inv.retained.invoiceAmount
+          : 0,
+        invoiceData: data.invoiceData,
+      };
+      // Save to OneDrive drafts store
+      fetch('/api/loxo/drafts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draft),
+      }).catch(console.warn);
+      setLoxoDrafts((prev) => {
+        const deduped = prev.filter((d) => d.placementId !== placement.id);
+        return [...deduped, draft];
+      });
+
+      showToast(`Auto-filled from Loxo: ${inv.candidateFullName || 'placement #' + placement.id}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load placement';
+      showToast(msg, 'error');
+      setActiveLoxoPlacementId(null);
+    } finally { setLoadingLoxoDetail(false); }
+  }, [draftsByPlacementId, handleLoxoDraftSelect, showToast]);
 
   const handleFileUpload = useCallback((file: File) => {
     const reader = new FileReader();
@@ -397,12 +505,9 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           ...(result.invoice as PlacementInvoice),
           id: generateId(), uploadedAt: new Date().toISOString(), status: 'draft',
         };
+        clearActiveSource();
         setInvoices((prev) => [inv, ...prev]);
-        setActiveId(inv.id);
-        setActiveOneDriveId(null);
-        setActiveLoxoId(null);
-        setActiveInvoice(inv);
-        setIsEditingPreview(false);
+        setActiveId(inv.id); setActiveInvoice(inv);
         showToast(`Extracted (${Math.round(result.confidence * 100)}% confidence)`, 'success');
       } catch { showToast('Could not read file — please use .xlsx', 'error'); }
     };
@@ -422,63 +527,45 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     showToast('File deleted', 'success');
   }, [activeId, showToast]);
 
-  // ── Submit (submitter flow) ───────────────────────────────────────
+  // ── Submit ────────────────────────────────────────────────────────
   const handleSubmitForApproval = useCallback(() => {
     if (activeInvoice) setSubmitModalOpen(true);
   }, [activeInvoice]);
 
   const confirmSubmit = useCallback(async () => {
     if (!activeInvoice) return;
-    setSubmitModalOpen(false);
-    setSubmitting(true);
-
+    setSubmitModalOpen(false); setSubmitting(true);
     const updated: PlacementInvoice = {
-      ...activeInvoice,
-      status: 'submitted',
+      ...activeInvoice, status: 'submitted',
       ...(commissions.length > 0 ? { commissions } as any : {}),
       ...(userHasEdited.current ? { overrideHtml: editableHtml } as any : {}),
     };
     setActiveInvoice(updated);
     setInvoices((prev) => prev.map((i) => (i.id === activeInvoice.id ? updated : i)));
 
-    // Mark Loxo draft as submitted
-    if (activeLoxoId) {
+    const currentLoxoId = activeLoxoId ?? (activeLoxoPlacementId ? `loxo_${activeLoxoPlacementId}` : null);
+    if (currentLoxoId) {
       fetch('/api/loxo/drafts', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: activeLoxoId, updates: { status: 'submitted' } }),
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: currentLoxoId, updates: { status: 'submitted' } }),
       }).catch(console.warn);
-      setLoxoDrafts((prev) => prev.map((d) => d.id === activeLoxoId ? { ...d, status: 'submitted' as const } : d));
+      setLoxoDrafts((prev) => prev.map((d) => d.id === currentLoxoId ? { ...d, status: 'submitted' as const } : d));
     }
 
     try {
       await fetch('/api/invoices/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          invoiceId: activeInvoice.id,
-          candidateName: activeInvoice.candidateFullName,
-          institutionName: activeInvoice.institutionName,
-          fileName: activeInvoice.fileName,
-          submittedBy: userName,
+          invoiceId: activeInvoice.id, candidateName: activeInvoice.candidateFullName,
+          institutionName: activeInvoice.institutionName, fileName: activeInvoice.fileName, submittedBy: userName,
         }),
       });
-
-      const candidate   = activeInvoice.candidateFullName || 'a new candidate';
-      const institution = activeInvoice.institutionName   || 'a client bank';
-      const position    = activeInvoice.newPosition       || '';
+      const candidate = activeInvoice.candidateFullName || 'a new candidate';
+      const institution = activeInvoice.institutionName || 'a client bank';
+      const position    = activeInvoice.newPosition || '';
       const appUrl      = process.env.NEXT_PUBLIC_APP_URL || '';
       const reviewUrl   = appUrl ? `${appUrl.replace(/\/$/, '')}/invoices` : '';
-
-      const notificationHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;">
-<p>Hi Adrian,</p>
-<p><strong>${userName}</strong> has submitted a new placement invoice for your review.</p>
-<table cellpadding="3"><tr><td style="color:#666;padding-right:14px;">Candidate:</td><td><strong>${candidate}</strong></td></tr>
-<tr><td style="color:#666;">Position:</td><td>${position}</td></tr>
-<tr><td style="color:#666;">Institution:</td><td>${institution}</td></tr></table>
-${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px 18px;background:#1F4F8A;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">Open Review Portal →</a></p>` : ''}
-</div>`;
-
+      const notificationHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;"><p>Hi Adrian,</p><p><strong>${userName}</strong> has submitted a new placement invoice for your review.</p><table cellpadding="3"><tr><td style="color:#666;padding-right:14px;">Candidate:</td><td><strong>${candidate}</strong></td></tr><tr><td style="color:#666;">Position:</td><td>${position}</td></tr><tr><td style="color:#666;">Institution:</td><td>${institution}</td></tr></table>${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px 18px;background:#1F4F8A;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">Open Review Portal →</a></p>` : ''}</div>`;
       await emailjs.send(
         process.env.NEXT_PUBLIC_EMAILJS_SERVICE_ID!,
         process.env.NEXT_PUBLIC_EMAILJS_TEMPLATE_ID!,
@@ -486,13 +573,11 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
         { publicKey: process.env.NEXT_PUBLIC_EMAILJS_PUBLIC_KEY! }
       );
       showToast('Invoice submitted. Adrian has been notified.', 'success');
-    } catch {
-      showToast('Submitted (notification may not have sent)', 'error');
-    } finally { setSubmitting(false); }
-  }, [activeInvoice, commissions, editableHtml, activeLoxoId, userName, showToast]);
+    } catch { showToast('Submitted (notification may not have sent)', 'error'); }
+    finally { setSubmitting(false); }
+  }, [activeInvoice, commissions, editableHtml, activeLoxoId, activeLoxoPlacementId, userName, showToast]);
 
-  // ── Approve + send (approver flow) ────────────────────────────────
-  // NOTE: toEmail is always Aaron's hardcoded address — no external emails
+  // ── Approve + send ────────────────────────────────────────────────
   const handleApprove = useCallback(() => {
     if (!activeInvoice || !email) return;
     setModalOpen(true);
@@ -500,22 +585,16 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
 
   const confirmSend = useCallback(async () => {
     if (!activeInvoice || !email) return;
-    setModalOpen(false);
-    setSending(true);
+    setModalOpen(false); setSending(true);
     try {
       const invoiceForSend: PlacementInvoice = {
-        ...activeInvoice,
-        status:     'approved',
-        approvedAt: new Date().toISOString(),
-        approvedBy: userUsername,
+        ...activeInvoice, status: 'approved',
+        approvedAt: new Date().toISOString(), approvedBy: userUsername,
       };
-
       const allCc = extraCc.trim() ? [...email.ccEmails, extraCc.trim()] : email.ccEmails;
       const htmlContent   = (activeInvoice as any).overrideHtml || editableHtml;
       const replyTo       = activeInvoice.recruiters[0]?.email || email.toEmail;
-      const allRecipients = [email.toEmail, ...allCc]
-        .filter(Boolean)
-        .filter((a, i, arr) => arr.indexOf(a) === i);
+      const allRecipients = [email.toEmail, ...allCc].filter(Boolean).filter((a, i, arr) => arr.indexOf(a) === i);
 
       await emailjs.send(
         process.env.NEXT_PUBLIC_EMAILJS_SERVICE_ID!,
@@ -524,56 +603,49 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
         { publicKey: process.env.NEXT_PUBLIC_EMAILJS_PUBLIC_KEY! }
       );
 
-      // Calendar invite
       const calAmount =
         invoiceForSend.contractType === 'contingent' ? invoiceForSend.contingent.invoiceAmount
-        : invoiceForSend.contractType === 'retained'  ? invoiceForSend.retained.invoiceAmount
-        : 0;
+        : invoiceForSend.contractType === 'retained'  ? invoiceForSend.retained.invoiceAmount : 0;
       generateAndDownloadICS(invoiceForSend, calAmount);
 
-      // Tracker — FIX: commissions now correctly in closure via dep array
+      // Tracker — commissions correctly in dep array
       fetch('/api/tracker/append', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ invoice: invoiceForSend, commissions }),
-      })
-        .then((r) => r.json())
-        .then((d) => {
-          if (d.ok) console.log('[tracker] appended at', d.range);
-          else if (d.skipped) console.log('[tracker] skipped:', d.reason);
-          else console.warn('[tracker] failed:', d.error);
-        })
-        .catch((err) => console.warn('[tracker] error:', err));
+      }).then((r) => r.json()).then((d) => {
+        if (d.ok) console.log('[tracker] appended at', d.range);
+        else if (d.skipped) console.log('[tracker] skipped:', d.reason);
+        else console.warn('[tracker] failed:', d.error);
+      }).catch((e) => console.warn('[tracker] error:', e));
 
-      // Mark Loxo draft approved
-      if (activeLoxoId) {
+      // Mark draft as approved
+      const currentLoxoId = activeLoxoId ?? (activeLoxoPlacementId ? `loxo_${activeLoxoPlacementId}` : null);
+      if (currentLoxoId) {
         fetch('/api/loxo/drafts', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: activeLoxoId, updates: { status: 'approved' } }),
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: currentLoxoId, updates: { status: 'approved' } }),
         }).catch(console.warn);
-        setLoxoDrafts((prev) => prev.map((d) => d.id === activeLoxoId ? { ...d, status: 'approved' as const } : d));
+        setLoxoDrafts((prev) => prev.map((d) => d.id === currentLoxoId ? { ...d, status: 'approved' as const } : d));
       }
 
       const sentTo = [email.toEmail, ...allCc];
       showToast(`Sent to ${sentTo.length} recipient(s)`, 'success');
       setExtraCc('');
       setActiveInvoice(invoiceForSend);
-      if (!activeOneDriveId && !activeLoxoId) {
+      if (!activeOneDriveId && !activeLoxoId && !activeLoxoPlacementId) {
         setInvoices((prev) => prev.map((i) => (i.id === activeInvoice.id ? invoiceForSend : i)));
       }
       appendLogEntry(buildLogEntry(invoiceForSend, sentTo, activeOneDriveId ? 'onedrive' : 'upload'));
     } catch (err: any) {
       showToast(err?.text || err?.message || 'Send failed', 'error');
     } finally { setSending(false); }
-  // FIX: commissions added to dep array so tracker always gets the current value
-  }, [activeInvoice, email, editableHtml, extraCc, activeOneDriveId, activeLoxoId, userUsername, commissions, showToast, appendLogEntry]);
+  }, [activeInvoice, email, editableHtml, extraCc, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, showToast, appendLogEntry]);
 
   const invoiceStatus = (activeInvoice?.status as string) || 'draft';
+  const isLoxoSource  = !!(activeLoxoId || activeLoxoPlacementId);
 
   return (
     <div className="h-screen flex flex-col overflow-hidden">
-      {/* Header */}
       <header className="flex items-center justify-between px-5 py-3 border-b border-[var(--border)] bg-white flex-shrink-0">
         <div className="flex items-center gap-3">
           {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -587,39 +659,58 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
         </div>
         <div className="flex items-center gap-3">
           {activeInvoice && <StatusBadge status={invoiceStatus} />}
-          <button
-            onClick={async () => { await fetch('/api/auth/logout', { method: 'POST' }); window.location.href = '/login'; }}
+          <button onClick={async () => { await fetch('/api/auth/logout', { method: 'POST' }); window.location.href = '/login'; }}
             className="text-[12px] text-[var(--gray-dk)] hover:text-[var(--text)] px-3 py-1 rounded border border-[var(--border)] bg-white">
             Sign out
           </button>
         </div>
       </header>
 
-      <div className="flex-1 grid overflow-hidden" style={{ gridTemplateColumns: '220px 1fr 260px' }}>
-        {/* Sidebar */}
+      <div className="flex-1 grid overflow-hidden" style={{ gridTemplateColumns: '240px 1fr 260px' }}>
         <SidebarPanel
+          // OneDrive
           oneDriveFiles={oneDriveFiles} oneDriveLoading={oneDriveLoading}
           oneDriveError={oneDriveError} activeOneDriveId={activeOneDriveId}
           onOneDriveSelect={handleOneDriveSelect} onRefresh={loadOneDriveFiles}
           logByFileId={logByFileId}
+          // Loxo drafts (webhook-pushed)
           loxoDrafts={loxoDrafts} loxoDraftsLoading={loxoDraftsLoading}
-          activeLoxoId={activeLoxoId} onLoxoSelect={handleLoxoSelect}
-          onLoxoRefresh={loadLoxoDrafts}
+          activeLoxoId={activeLoxoId} onLoxoDraftSelect={handleLoxoDraftSelect}
+          onLoxoDraftsRefresh={loadLoxoDrafts}
+          // Loxo historical placements
+          loxoPlacements={loxoPlacements} loxoPlacementsLoading={loxoPlacementsLoading}
+          loxoPlacementsError={loxoPlacementsError}
+          activeLoxoPlacementId={activeLoxoPlacementId} loadingLoxoDetail={loadingLoxoDetail}
+          onLoxoPlacementSelect={handleLoxoPlacementSelect}
+          draftsByPlacementId={draftsByPlacementId}
+          loxoPage={loxoPage} loxoTotal={loxoTotal}
+          onLoxoLoadMore={() => loadLoxoPlacements(loxoPage + 1)}
+          onLoxoPlacementsRefresh={() => loadLoxoPlacements(1)}
+          // Local uploads
           invoices={invoices} activeLocalId={activeId}
           onLocalSelect={handleLocalSelect} onDelete={handleDelete}
           onUpload={handleFileUpload} fileInputRef={fileInputRef}
           isSubmitter={isSubmitter}
         />
 
-        {/* Preview */}
         <main className="overflow-y-auto bg-white">
-          {fetchingFile ? (
-            <div className="p-8 text-center text-[var(--gray)]">Loading…</div>
+          {fetchingFile || loadingLoxoDetail ? (
+            <div className="h-full flex items-center justify-center">
+              <div className="text-center">
+                <div className="text-[13px] text-[var(--text)] font-medium mb-1">
+                  {loadingLoxoDetail ? 'Fetching from Loxo…' : 'Loading…'}
+                </div>
+                <div className="text-[11px] text-[var(--gray)]">
+                  {loadingLoxoDetail ? 'Pulling placement, job, candidate & company data' : ''}
+                </div>
+              </div>
+            </div>
           ) : !activeInvoice ? (
             <EmptyState
               onPickFile={() => fileInputRef.current?.click()}
               isSubmitter={isSubmitter}
               pendingLoxoCount={loxoDrafts.filter((d) => d.status === 'pending').length}
+              loxoPlacementsCount={loxoPlacements.length}
             />
           ) : (
             <PreviewPanel
@@ -629,19 +720,17 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
               onToggleEdit={() => setIsEditingPreview((v) => !v)}
               onMarkEdited={() => { userHasEdited.current = true; }}
               canEdit={isSubmitter ? invoiceStatus === 'draft' : isApprover && invoiceStatus !== 'approved'}
-              isLoxoDraft={!!activeLoxoId}
+              isLoxoSource={isLoxoSource}
             />
           )}
         </main>
 
-        {/* Right panel */}
         <aside className="border-l border-[var(--border)] bg-[var(--bg)] overflow-y-auto">
           {activeInvoice && email && (
             <>
               <div className="p-4 border-b border-[var(--border)]">
                 <CommissionEditor
-                  recruiters={activeInvoice.recruiters}
-                  commissions={commissions}
+                  recruiters={activeInvoice.recruiters} commissions={commissions}
                   onChange={(c) => { userHasEdited.current = false; setCommissions(c); }}
                   readOnly={invoiceStatus === 'approved'}
                 />
@@ -656,14 +745,12 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
         </aside>
       </div>
 
-      {/* Submit modal */}
       {submitModalOpen && activeInvoice && (
         <Modal onClose={() => setSubmitModalOpen(false)}>
           <div className="p-5 max-w-md">
             <h3 className="text-[16px] font-semibold mb-2">Submit for approval?</h3>
             <p className="text-[13px] text-[var(--gray-dk)] mb-4 leading-relaxed">
-              This will submit <strong>{activeInvoice.candidateFullName || 'this invoice'}</strong>&apos;s
-              placement invoice for Adrian&apos;s review.
+              Submit <strong>{activeInvoice.candidateFullName || 'this invoice'}</strong>&apos;s placement invoice for Adrian&apos;s review.
             </p>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setSubmitModalOpen(false)}
@@ -675,30 +762,23 @@ ${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px
         </Modal>
       )}
 
-      {/* Approve modal */}
       {modalOpen && email && activeInvoice && (
         <Modal onClose={() => setModalOpen(false)}>
           <div className="p-5 max-w-md">
             <h3 className="text-[16px] font-semibold mb-2">Approve and send invoice?</h3>
             <p className="text-[13px] text-[var(--gray-dk)] mb-4 leading-relaxed">
-              Email will be sent to <strong>{email.toEmail}</strong> with <strong>{email.ccEmails.length}</strong> CC&apos;d.
+              Email will go to <strong>{email.toEmail}</strong> with <strong>{email.ccEmails.length}</strong> CC&apos;d.
             </p>
             <div className="mb-4">
-              <label className="block text-[11px] font-semibold text-[var(--gray)] mb-1 uppercase tracking-[.07em]">
-                Add extra CC (optional)
-              </label>
+              <label className="block text-[11px] font-semibold text-[var(--gray)] mb-1 uppercase tracking-[.07em]">Add extra CC (optional)</label>
               <input type="email" placeholder="another@example.com" value={extraCc}
                 onChange={(e) => setExtraCc(e.target.value)}
                 className="w-full border border-[var(--border)] rounded-md px-3 py-[6px] text-[13px] outline-none focus:border-[var(--blue)]" />
-              <div className="text-[10px] text-[var(--gray)] mt-1">
-                Already CC&apos;d: {email.ccEmails.join(', ') || 'none'}
-              </div>
+              <div className="text-[10px] text-[var(--gray)] mt-1">Already CC&apos;d: {email.ccEmails.join(', ') || 'none'}</div>
             </div>
             <div className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md bg-[var(--blue-lt)] border border-[var(--border)]">
               <span className="text-[14px] mt-[1px]">📅</span>
-              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">
-                A <strong>calendar invite (.ics)</strong> will download automatically.
-              </div>
+              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite (.ics)</strong> will download automatically.</div>
             </div>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setModalOpen(false)}
@@ -721,7 +801,13 @@ interface SidebarPanelProps {
   activeOneDriveId: string | null; onOneDriveSelect: (f: OneDriveFile) => void; onRefresh: () => void;
   logByFileId: Map<string, LogEntry>;
   loxoDrafts: LoxoDraft[]; loxoDraftsLoading: boolean;
-  activeLoxoId: string | null; onLoxoSelect: (d: LoxoDraft) => void; onLoxoRefresh: () => void;
+  activeLoxoId: string | null; onLoxoDraftSelect: (d: LoxoDraft) => void; onLoxoDraftsRefresh: () => void;
+  loxoPlacements: LoxoPlacementSummary[]; loxoPlacementsLoading: boolean; loxoPlacementsError: string | null;
+  activeLoxoPlacementId: number | null; loadingLoxoDetail: boolean;
+  onLoxoPlacementSelect: (p: LoxoPlacementSummary) => void;
+  draftsByPlacementId: Map<number, LoxoDraft>;
+  loxoPage: number; loxoTotal: number;
+  onLoxoLoadMore: () => void; onLoxoPlacementsRefresh: () => void;
   invoices: PlacementInvoice[]; activeLocalId: string;
   onLocalSelect: (id: string) => void; onDelete: (id: string) => void;
   onUpload: (file: File) => void; fileInputRef: React.RefObject<HTMLInputElement>;
@@ -729,74 +815,98 @@ interface SidebarPanelProps {
 }
 
 function SidebarPanel(p: SidebarPanelProps) {
-  const pendingCount = p.loxoDrafts.filter((d) => d.status === 'pending').length;
+  const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending').length;
+  const hasMore = p.loxoPlacements.length < p.loxoTotal;
 
   return (
-    <div className="border-r border-[var(--border)] bg-white overflow-y-auto flex flex-col h-full">
+    <div className="border-r border-[var(--border)] bg-white overflow-y-auto flex flex-col h-full text-left">
 
-      {/* ── Loxo auto-fills ──────────────────────────────────────── */}
+      {/* ── Loxo Placements (historical) ─────────────────────────── */}
       <div className="px-[14px] pt-3 pb-2 flex items-center justify-between flex-shrink-0">
         <div className="flex items-center gap-1">
-          <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">
-            Loxo Auto-fills
-          </div>
-          {pendingCount > 0 && (
+          <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">Loxo Placements</div>
+          {pendingDraftCount > 0 && (
             <span className="flex items-center justify-center w-[16px] h-[16px] rounded-full bg-[var(--blue)] text-white text-[9px] font-bold">
-              {pendingCount}
+              {pendingDraftCount}
             </span>
           )}
         </div>
-        <button type="button" onClick={p.onLoxoRefresh} className="text-[10px] text-[var(--blue)] hover:underline">Refresh</button>
+        <button type="button" onClick={p.onLoxoPlacementsRefresh}
+          className="text-[10px] text-[var(--blue)] hover:underline">Refresh</button>
       </div>
 
-      {p.loxoDraftsLoading && (
-        <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading…</p>
+      {p.loxoPlacementsLoading && p.loxoPlacements.length === 0 && (
+        <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading placements…</p>
       )}
-      {!p.loxoDraftsLoading && p.loxoDrafts.length === 0 && (
-        <p className="px-[14px] pb-3 text-[11px] text-[var(--gray)] leading-relaxed">
-          Drafts appear here automatically when a candidate is placed in Loxo.
-        </p>
+      {p.loxoPlacementsError && (
+        <p className="px-[14px] pb-2 text-[11px] text-[var(--red)] leading-relaxed">{p.loxoPlacementsError}</p>
+      )}
+      {!p.loxoPlacementsLoading && !p.loxoPlacementsError && p.loxoPlacements.length === 0 && (
+        <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements found in Loxo.</p>
       )}
 
-      {p.loxoDrafts.map((draft) => {
-        const active = draft.id === p.activeLoxoId;
+      {p.loxoPlacements.map((placement) => {
+        const isActive  = placement.id === p.activeLoxoPlacementId;
+        const draft     = p.draftsByPlacementId.get(placement.id);
+        const isLoading = p.loadingLoxoDetail && isActive;
+        const status    = draft?.status ?? 'new';
+
         return (
-          <button key={draft.id} onClick={() => p.onLoxoSelect(draft)}
-            className={`w-full flex items-start gap-[9px] px-[14px] py-[9px] border-l-[3px] text-left transition-all flex-shrink-0
-              ${active ? 'bg-[var(--blue-lt)] border-[var(--blue)]' : 'border-transparent hover:bg-[var(--bg)]'}`}>
-            <div className={`flex-shrink-0 mt-[2px] w-[16px] h-[16px] rounded-full flex items-center justify-center text-[8px] font-bold
-              ${draft.status === 'pending' ? 'bg-[#FFF8E1] text-[#F57F17]' : 'bg-[var(--green-lt)] text-[var(--green)]'}`}>
-              {draft.status === 'pending' ? '●' : '✓'}
+          <button key={placement.id} onClick={() => p.onLoxoPlacementSelect(placement)}
+            disabled={p.loadingLoxoDetail}
+            className={`w-full flex items-start gap-[9px] px-[14px] py-[9px] border-l-[3px] text-left transition-all flex-shrink-0 disabled:opacity-60
+              ${isActive ? 'bg-[var(--blue-lt)] border-[var(--blue)]' : 'border-transparent hover:bg-[var(--bg)]'}`}>
+            {/* Status indicator */}
+            <div className={`flex-shrink-0 mt-[3px] w-[14px] h-[14px] rounded-full flex items-center justify-center text-[8px]
+              ${isLoading            ? 'bg-[var(--border)] animate-pulse'
+              : status === 'approved' ? 'bg-[var(--green-lt)]'
+              : status === 'submitted'? 'bg-[#FFF3E0]'
+              : status === 'pending'  ? 'bg-[#FFF8E1]'
+              : 'bg-[var(--bg)] border border-[var(--border)]'}`}>
+              {!isLoading && (status === 'approved' ? '✓' : status === 'submitted' ? '→' : status === 'pending' ? '●' : '')}
             </div>
             <div className="flex-1 min-w-0">
               <div className="text-[11px] font-semibold text-[var(--text)] truncate">
-                {draft.candidateFullName || `Placement #${draft.placementId}`}
+                {placement.candidateName || `Placement #${placement.id}`}
               </div>
-              <div className="text-[10px] text-[var(--gray-dk)] truncate">{draft.institutionName || '—'}</div>
+              <div className="text-[10px] text-[var(--gray-dk)] truncate">
+                {placement.institutionName || placement.jobTitle || '—'}
+              </div>
               <div className="flex items-center gap-2 mt-[2px]">
-                <span className="text-[9px] text-[var(--gray)]">
-                  {new Date(draft.createdAt).toLocaleDateString()}
-                </span>
-                {draft.invoiceAmount > 0 && (
-                  <span className="text-[9px] font-semibold text-[var(--blue)]">
-                    ${Math.round(draft.invoiceAmount).toLocaleString()}
+                {placement.startDate && (
+                  <span className="text-[9px] text-[var(--gray)]">
+                    Start: {new Date(placement.startDate).toLocaleDateString()}
+                  </span>
+                )}
+                {placement.salary > 0 && (
+                  <span className="text-[9px] text-[var(--gray)]">
+                    ${Math.round(placement.salary / 1000)}k
                   </span>
                 )}
               </div>
             </div>
-            <StatusBadge status={draft.status} />
+            {draft && <StatusBadge status={draft.status} />}
+            {!draft && (
+              <span className="text-[9px] text-[var(--gray)] flex-shrink-0 mt-[2px]">
+                {isLoading ? 'loading…' : 'click to fill'}
+              </span>
+            )}
           </button>
         );
       })}
 
+      {hasMore && (
+        <button onClick={p.onLoxoLoadMore} disabled={p.loxoPlacementsLoading}
+          className="mx-[14px] my-2 py-[6px] text-[11px] text-[var(--blue)] border border-[var(--border)] rounded-md hover:bg-[var(--bg)] disabled:opacity-50">
+          {p.loxoPlacementsLoading ? 'Loading…' : `Load more (${p.loxoPlacements.length} of ${p.loxoTotal})`}
+        </button>
+      )}
+
       {/* ── OneDrive ─────────────────────────────────────────────── */}
       <div className="px-[14px] pt-3 pb-2 flex items-center justify-between border-t border-[var(--border)] mt-1 flex-shrink-0">
-        <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">
-          EES Placements (OneDrive)
-        </div>
+        <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">EES Placements (OneDrive)</div>
         <button type="button" onClick={p.onRefresh} className="text-[10px] text-[var(--blue)] hover:underline">Refresh</button>
       </div>
-
       {p.oneDriveLoading && <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading…</p>}
       {p.oneDriveError  && <p className="px-[14px] pb-2 text-[11px] text-[var(--red)]">{p.oneDriveError}</p>}
       {!p.oneDriveLoading && p.oneDriveFiles.length === 0 && !p.oneDriveError && (
@@ -817,9 +927,7 @@ function SidebarPanel(p: SidebarPanelProps) {
             </div>
             {prior && (
               <span className="flex items-center justify-center flex-shrink-0 w-[18px] h-[18px] rounded-full" style={{ background: 'var(--green-lt)' }}>
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--green)" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--green)" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
               </span>
             )}
           </button>
@@ -837,10 +945,9 @@ function SidebarPanel(p: SidebarPanelProps) {
           onChange={(e) => { const f = e.target.files?.[0]; if (f) p.onUpload(f); e.target.value = ''; }}
           className="hidden" />
       </div>
-
       <div className="pb-4">
         {p.invoices.length === 0 ? (
-          <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No invoices yet. Upload an .xlsx form.</p>
+          <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No invoices yet.</p>
         ) : (
           p.invoices.map((inv) => {
             const active = inv.id === p.activeLocalId;
@@ -865,28 +972,33 @@ function SidebarPanel(p: SidebarPanelProps) {
 }
 
 // ── Empty state ───────────────────────────────────────────────────────
-function EmptyState({ onPickFile, isSubmitter, pendingLoxoCount }: {
-  onPickFile: () => void; isSubmitter: boolean; pendingLoxoCount: number;
+function EmptyState({ onPickFile, isSubmitter, pendingLoxoCount, loxoPlacementsCount }: {
+  onPickFile: () => void; isSubmitter: boolean; pendingLoxoCount: number; loxoPlacementsCount: number;
 }) {
   return (
     <div className="h-full flex items-center justify-center text-center p-8">
       <div>
         {pendingLoxoCount > 0 && (
-          <div className="mb-4 px-4 py-3 rounded-lg bg-[#FFF8E1] border border-[#FFE082] text-[13px] text-[#F57F17] font-medium">
-            ✦ {pendingLoxoCount} Loxo auto-filled {pendingLoxoCount === 1 ? 'draft' : 'drafts'} ready to review
+          <div className="mb-3 px-4 py-3 rounded-lg bg-[#FFF8E1] border border-[#FFE082] text-[13px] text-[#F57F17] font-medium">
+            ✦ {pendingLoxoCount} new Loxo {pendingLoxoCount === 1 ? 'placement' : 'placements'} ready to fill
+          </div>
+        )}
+        {loxoPlacementsCount > 0 && pendingLoxoCount === 0 && (
+          <div className="mb-3 px-4 py-2 rounded-lg bg-[var(--blue-lt)] border border-[var(--border)] text-[12px] text-[var(--blue)]">
+            {loxoPlacementsCount} Loxo placements loaded — click any to auto-fill the form
           </div>
         )}
         <div className="text-[14px] text-[var(--text)] font-semibold mb-2">
-          {isSubmitter ? 'Upload an invoice to get started' : 'Select an invoice to review'}
+          {isSubmitter ? 'Select a placement to get started' : 'Select an invoice to review'}
         </div>
         <div className="text-[12px] text-[var(--gray-dk)] mb-4 max-w-sm mx-auto">
           {isSubmitter
-            ? 'Upload an Excel placement form or select a Loxo auto-fill from the sidebar.'
-            : 'Pick a submitted invoice from the sidebar, load from OneDrive, or review a Loxo draft.'}
+            ? 'Click any Loxo placement in the sidebar to auto-fill the invoice form, or upload an Excel file manually.'
+            : 'Pick a placement from the sidebar to auto-fill and review, or load from OneDrive.'}
         </div>
         {isSubmitter && (
-          <button onClick={onPickFile} className="px-4 py-2 text-[12px] rounded-md bg-[var(--blue)] text-white hover:opacity-90">
-            Upload .xlsx
+          <button onClick={onPickFile} className="px-4 py-2 text-[12px] rounded-md border border-[var(--border)] bg-white text-[var(--text)] hover:bg-[var(--bg)]">
+            Upload .xlsx manually
           </button>
         )}
       </div>
@@ -895,32 +1007,22 @@ function EmptyState({ onPickFile, isSubmitter, pendingLoxoCount }: {
 }
 
 // ── Preview panel ─────────────────────────────────────────────────────
-function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEditing, onToggleEdit, onMarkEdited, canEdit, isLoxoDraft }: {
-  invoice: PlacementInvoice;
-  email: ReturnType<typeof buildEmail> | null;
-  editableHtml: string;
-  onEditableHtmlChange: (v: string) => void;
-  isEditing: boolean;
-  onToggleEdit: () => void;
-  onMarkEdited: () => void;
-  canEdit: boolean;
-  isLoxoDraft: boolean;
+function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEditing, onToggleEdit, onMarkEdited, canEdit, isLoxoSource }: {
+  invoice: PlacementInvoice; email: ReturnType<typeof buildEmail> | null;
+  editableHtml: string; onEditableHtmlChange: (v: string) => void;
+  isEditing: boolean; onToggleEdit: () => void; onMarkEdited: () => void;
+  canEdit: boolean; isLoxoSource: boolean;
 }) {
   if (!email) return null;
   const editableRef = useRef<HTMLDivElement>(null);
 
   function handleToggleEdit() {
-    if (!isEditing) {
-      onToggleEdit();
-    } else {
-      if (editableRef.current) {
-        onMarkEdited();
-        onEditableHtmlChange(editableRef.current.innerHTML);
-      }
+    if (!isEditing) { onToggleEdit(); }
+    else {
+      if (editableRef.current) { onMarkEdited(); onEditableHtmlChange(editableRef.current.innerHTML); }
       onToggleEdit();
     }
   }
-
   useEffect(() => {
     if (isEditing && editableRef.current) {
       editableRef.current.innerHTML = editableHtml || email?.htmlBody || '';
@@ -931,11 +1033,11 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
 
   return (
     <div className="p-5">
-      {isLoxoDraft && (
+      {isLoxoSource && (
         <div className="mb-3 px-3 py-2 rounded-md bg-[#FFF8E1] border border-[#FFE082] flex items-center gap-2">
           <span className="text-[13px]">✦</span>
           <div className="text-[11px] text-[#E65100] leading-relaxed">
-            <strong>Auto-filled from Loxo</strong> — review all fields before submitting.
+            <strong>Auto-filled from Loxo</strong> — review all fields before submitting. Edit the preview if anything needs correcting.
           </div>
         </div>
       )}
@@ -944,9 +1046,7 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
           <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)]">Email Preview</div>
           <div className="text-[14px] font-semibold text-[var(--text)] mt-1 truncate">{email.subject}</div>
           <div className="text-[11px] text-[var(--gray-dk)] mt-1">To: {email.toEmail}</div>
-          {email.ccEmails.length > 0 && (
-            <div className="text-[11px] text-[var(--gray-dk)]">Cc: {email.ccEmails.join(', ')}</div>
-          )}
+          {email.ccEmails.length > 0 && <div className="text-[11px] text-[var(--gray-dk)]">Cc: {email.ccEmails.join(', ')}</div>}
         </div>
         {canEdit && (
           <button onClick={handleToggleEdit}
@@ -955,7 +1055,6 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
           </button>
         )}
       </div>
-
       {isEditing ? (
         <div className="border border-[var(--blue)] rounded-md">
           <div className="px-3 py-2 bg-[var(--blue-lt)] text-[11px] text-[var(--blue)] font-semibold border-b border-[var(--blue)] rounded-t-md select-none">
@@ -968,12 +1067,10 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
         <div className="border border-[var(--border)] rounded-md p-4 bg-white"
           dangerouslySetInnerHTML={{ __html: editableHtml || email.htmlBody }} />
       )}
-
       <details className="mt-4">
         <summary className="text-[11px] text-[var(--gray-dk)] cursor-pointer">Plain-text fallback</summary>
         <pre className="text-[11px] mt-2 p-3 bg-[var(--bg)] rounded border border-[var(--border)] whitespace-pre-wrap font-mono">{email.plainTextBody}</pre>
       </details>
-
       <details className="mt-3">
         <summary className="text-[11px] text-[var(--gray-dk)] cursor-pointer">Extracted data (debug)</summary>
         <div className="text-[11px] mt-2 p-3 bg-[var(--bg)] rounded border border-[var(--border)] grid grid-cols-2 gap-x-4 gap-y-1">
@@ -983,7 +1080,7 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
           <span className="text-[var(--gray)]">Market</span><span>{invoice.bankLocationMarket || '—'}</span>
           <span className="text-[var(--gray)]">Start date</span><span>{formatDate(invoice.officialStartDate) || '—'}</span>
           <span className="text-[var(--gray)]">Contract type</span><span>{invoice.contractType || '—'}</span>
-          <span className="text-[var(--gray)]">Source</span><span>{isLoxoDraft ? '✦ Loxo auto-fill' : 'Manual upload'}</span>
+          <span className="text-[var(--gray)]">Source</span><span>{isLoxoSource ? '✦ Loxo auto-fill' : 'Manual upload'}</span>
         </div>
       </details>
     </div>
@@ -994,13 +1091,11 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
 function SubmitPanel({ invoice, email, submitting, onSubmit }: {
   invoice: PlacementInvoice; email: ReturnType<typeof buildEmail>; submitting: boolean; onSubmit: () => void;
 }) {
-  const status     = (invoice.status as string) || 'draft';
-  const canSubmit  = status === 'draft';
+  const status    = (invoice.status as string) || 'draft';
+  const canSubmit = status === 'draft';
   const invoiceAmount =
     invoice.contractType === 'contingent' ? invoice.contingent.invoiceAmount
-    : invoice.contractType === 'retained'  ? invoice.retained.invoiceAmount
-    : 0;
-
+    : invoice.contractType === 'retained'  ? invoice.retained.invoiceAmount : 0;
   return (
     <div className="p-4">
       <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)] mb-3">Workflow</div>
@@ -1029,8 +1124,7 @@ function SubmitPanel({ invoice, email, submitting, onSubmit }: {
         style={{ background: canSubmit ? 'var(--blue)' : 'var(--gray)' }}>
         {status === 'submitted' ? '✓ Submitted — awaiting Adrian'
           : status === 'approved' ? '✓ Approved'
-          : submitting ? 'Submitting…'
-          : 'Submit for Approval'}
+          : submitting ? 'Submitting…' : 'Submit for Approval'}
       </button>
       {status === 'submitted' && (
         <p className="text-[11px] text-[var(--gray)] mt-2 text-center">Adrian has been notified.</p>
@@ -1048,9 +1142,7 @@ function ApprovePanel({ invoice, email, sending, onApprove }: {
   const status     = (invoice.status as string) || 'draft';
   const invoiceAmount =
     invoice.contractType === 'contingent' ? invoice.contingent.invoiceAmount
-    : invoice.contractType === 'retained'  ? invoice.retained.invoiceAmount
-    : 0;
-
+    : invoice.contractType === 'retained'  ? invoice.retained.invoiceAmount : 0;
   return (
     <div className="p-4">
       <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)] mb-2">Recipients</div>
@@ -1066,10 +1158,7 @@ function ApprovePanel({ invoice, email, sending, onApprove }: {
           <div className="text-[9px] font-semibold uppercase tracking-wide text-[var(--gray)] mb-1">CC ({cc.length})</div>
           <div className="space-y-1">
             {recipients.filter((r) => r.role !== 'to_ap').map((r, idx) => {
-              const label =
-                r.role === 'cc_default'   ? 'Default CC'
-                : r.role === 'cc_recruiter' ? 'Recruiter'
-                : 'Extra CC';
+              const label = r.role === 'cc_default' ? 'Default CC' : r.role === 'cc_recruiter' ? 'Recruiter' : 'Extra CC';
               return (
                 <div key={`${r.email}-${idx}`} className="bg-white border border-[var(--border)] rounded-md px-2 py-[5px] text-[11px]">
                   <div className="flex items-center justify-between gap-1">
