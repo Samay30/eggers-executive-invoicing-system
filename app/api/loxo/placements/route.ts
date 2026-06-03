@@ -1,9 +1,12 @@
 // app/api/loxo/placements/route.ts
-// Lists all placements from Loxo — fast single call, no detail fetching.
-// The sidebar uses this to show all historical placements immediately.
-// Full invoice data is only fetched when a recruiter clicks one (via /api/loxo/generate).
+// Lists all placements from Loxo using cursor-based pagination (scroll_id).
+// The Loxo placements endpoint does NOT support page/per_page parameters.
+// Use scroll_id returned in each response to fetch the next page.
 //
-// GET /api/loxo/placements?page=1&per_page=50
+// GET /api/loxo/placements
+// GET /api/loxo/placements?scroll_id=<cursor>   — next page
+// GET /api/loxo/placements?job_id=<id>          — filter by job
+// GET /api/loxo/placements?query=<lucene>       — search
 
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -41,8 +44,8 @@ interface LoxoPlacementsResponse {
   results?:    LoxoPlacementSummary[];
   total?:      number;
   total_count?: number;
-  page?:       number;
-  per_page?:   number;
+  // Cursor for the next page — pass back as scroll_id to get more results
+  scroll_id?:  string;
 }
 
 export const runtime = 'nodejs';
@@ -55,11 +58,27 @@ export async function GET(request: NextRequest) {
   }
 
   const { searchParams } = request.nextUrl;
-  const page     = searchParams.get('page')     || '1';
-  const per_page = searchParams.get('per_page') || '50';
+
+  // Build Loxo query params — only the parameters the API actually accepts
+  const params = new URLSearchParams();
+
+  // Cursor-based pagination: pass scroll_id to get the next page of results
+  const scrollId = searchParams.get('scroll_id');
+  if (scrollId) params.set('scroll_id', scrollId);
+
+  // Optional filters supported by the Loxo placements endpoint
+  const jobId  = searchParams.get('job_id');
+  if (jobId)  params.set('job_id', jobId);
+
+  const query  = searchParams.get('query');
+  if (query)  params.set('query', query);
+
+  const includeRelated = searchParams.get('include_related_agencies');
+  if (includeRelated) params.set('include_related_agencies', includeRelated);
 
   try {
-    const url = `${BASE}/placements?page=${page}&per_page=${per_page}`;
+    const qs  = params.toString();
+    const url = `${BASE}/placements${qs ? `?${qs}` : ''}`;
     const res = await fetch(url, {
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -101,9 +120,9 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       ok: true,
       placements,
-      total:   raw.total ?? raw.total_count ?? placements.length,
-      page:    Number(page),
-      perPage: Number(per_page),
+      total:    raw.total ?? raw.total_count ?? placements.length,
+      // Return the scroll_id so the caller can fetch the next page
+      scrollId: raw.scroll_id ?? null,
     });
 
   } catch (err) {

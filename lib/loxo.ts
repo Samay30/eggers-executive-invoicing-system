@@ -104,9 +104,12 @@ export function customField<T>(
   return f?.value != null ? (f.value as unknown as T) : defaultValue;
 }
 
-// ── List all placements (page-based pagination) ───────────────────────
-// Fast — returns summary info only, no detail calls.
-// Pass page=1,2,3... and per_page (max 100) to paginate.
+// ── List placements (cursor-based pagination) ─────────────────────────
+// The Loxo placements endpoint uses scroll_id for pagination.
+// page/per_page are NOT supported and will cause a 422 error.
+//
+// Pass the scroll_id from the previous response to get the next page.
+// When scroll_id is null/undefined in the response, you've reached the end.
 export interface LoxoPlacementListItem {
   id:          number;
   job_id?:     number;
@@ -120,18 +123,28 @@ export interface LoxoPlacementListItem {
   company?:    { name?: string };
 }
 
-export async function listPlacements(
-  page = 1,
-  perPage = 50
-): Promise<{ placements: LoxoPlacementListItem[]; total: number }> {
-  const data = await loxoGet<Record<string, unknown>>(
-    `placements?page=${page}&per_page=${perPage}`
-  );
+export async function listPlacements(options: {
+  scrollId?: string;
+  jobId?: number;
+  query?: string;
+} = {}): Promise<{ placements: LoxoPlacementListItem[]; total: number; scrollId?: string }> {
+  const params = new URLSearchParams();
+  if (options.scrollId) params.set('scroll_id', options.scrollId);
+  if (options.jobId)    params.set('job_id', String(options.jobId));
+  if (options.query)    params.set('query', options.query);
+
+  const qs   = params.toString();
+  const path = `placements${qs ? `?${qs}` : ''}`;
+
+  const data = await loxoGet<Record<string, unknown>>(path);
+
   const list: LoxoPlacementListItem[] =
     (data.placements as LoxoPlacementListItem[]) ??
     (data.data       as LoxoPlacementListItem[]) ??
     (data.results    as LoxoPlacementListItem[]) ??
     [];
-  const total = (data.total as number) ?? (data.total_count as number) ?? list.length;
-  return { placements: list, total };
+  const total    = (data.total as number) ?? (data.total_count as number) ?? list.length;
+  const scrollId = (data.scroll_id as string | undefined) ?? undefined;
+
+  return { placements: list, total, scrollId };
 }
