@@ -1,63 +1,151 @@
 // app/api/loxo/generate/route.ts
-// Manual trigger: GET /api/loxo/generate?placementId=12345
+// GET /api/loxo/generate?placementId=12345
 //
-// Fetches all Loxo records for a placement and maps them to a PlacementInvoice.
-// Handles missing job_id gracefully — job data is treated as optional.
+// Fetches all Loxo records for a placement and maps to PlacementInvoice.
+// Also returns rawLoxo in the response so the UI can show what Loxo actually sent
+// (useful for diagnosing empty fields).
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getPlacement, getJob, getPerson, getCompany } from '@/lib/loxo';
+import { getJob, getPerson, getCompany } from '@/lib/loxo';
 import { mapLoxoToInvoice } from '@/lib/loxoMapper';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
+const AGENCY_SLUG = process.env.LOXO_AGENCY_SLUG ?? 'eggers-executive-search';
+const BASE        = `https://pod4.app.loxo.co/api/${AGENCY_SLUG}`;
+
+async function loxoFetch(path: string) {
+  const apiKey = process.env.LOXO_API_KEY!;
+  const res = await fetch(`${BASE}/${path}`, {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => res.statusText);
+    throw new Error(`Loxo GET /${path} → ${res.status}: ${err}`);
+  }
+  return res.json();
+}
+
 export async function GET(request: NextRequest) {
   const placementId = Number(request.nextUrl.searchParams.get('placementId'));
   if (!placementId) return NextResponse.json({ error: 'placementId is required' }, { status: 400 });
 
+  const apiKey = process.env.LOXO_API_KEY;
+  if (!apiKey) return NextResponse.json({ error: 'LOXO_API_KEY not configured' }, { status: 500 });
+
   try {
-    // Fetch the placement detail
-    const placement = await getPlacement(placementId);
+    // Fetch the raw placement — keep as unknown so we can inspect real shape
+    const rawPlacement = await loxoFetch(`placements/${placementId}`);
+    console.log('[loxo/generate] raw placement:', JSON.stringify(rawPlacement, null, 2));
 
-    // job_id can be missing from the Loxo response — guard before calling getJob
-    const jobId = placement.job_id;
-    if (!jobId) {
-      console.warn(`[loxo/generate] placement ${placementId} has no job_id — skipping job/company fetch`);
-    }
+    // Loxo may wrap the record: { placement: {...} } or return it directly
+    const p = rawPlacement?.placement ?? rawPlacement;
 
-    // Fetch job (and derive company_id from it) only when job_id is present
-    const job = jobId ? await getJob(jobId).catch((err) => {
-      console.warn(`[loxo/generate] getJob(${jobId}) failed: ${err.message} — continuing without job data`);
-      return null;
-    }) : null;
+    // Extract IDs — handle both top-level and nested shapes
+    const jobId    = p.job_id    ?? p.job?.id    ?? null;
+    const personId = p.person_id ?? p.person?.id ?? null;
 
-    const companyId = job?.company_id;
+    // Fetch job (required for company_id, job title, recruiters)
+    const rawJob = jobId
+      ? await loxoFetch(`jobs/${jobId}`).catch((err: Error) => {
+          console.warn(`[loxo/generate] getJob(${jobId}) failed:`, err.message);
+          return null;
+        })
+      : null;
+    console.log('[loxo/generate] raw job:', JSON.stringify(rawJob, null, 2));
 
-    // Fetch person and company in parallel; both are optional if IDs are missing
-    const [person, company] = await Promise.all([
-      placement.person_id
-        ? getPerson(placement.person_id).catch((err) => {
-            console.warn(`[loxo/generate] getPerson failed: ${err.message}`);
+    const job = rawJob?.job ?? rawJob;
+    const companyId = job?.company_id ?? null;
+
+    // Fetch person and company in parallel
+    const [rawPerson, rawCompany] = await Promise.all([
+      personId
+        ? loxoFetch(`people/${personId}`).catch((err: Error) => {
+            console.warn(`[loxo/generate] getPerson(${personId}) failed:`, err.message);
             return null;
           })
         : Promise.resolve(null),
       companyId
-        ? getCompany(companyId).catch((err) => {
-            console.warn(`[loxo/generate] getCompany failed: ${err.message}`);
+        ? loxoFetch(`companies/${companyId}`).catch((err: Error) => {
+            console.warn(`[loxo/generate] getCompany(${companyId}) failed:`, err.message);
             return null;
           })
         : Promise.resolve(null),
     ]);
+    console.log('[loxo/generate] raw person:', JSON.stringify(rawPerson, null, 2));
+    console.log('[loxo/generate] raw company:', JSON.stringify(rawCompany, null, 2));
 
-    // mapLoxoToInvoice now receives null-safe values
+    // Unwrap if Loxo wraps in a keyed object
+    const person  = rawPerson?.person   ?? rawPerson  ?? { id: 0 };
+    const company = rawCompany?.company ?? rawCompany ?? { id: 0 };
+
+    // Build a normalised placement object that mapLoxoToInvoice can consume
+    // Merge top-level fields with any embedded person/job data from the list endpoint
+    const normalizedPlacement = {
+      id:                    p.id             ?? placementId,
+      job_id:                jobId            ?? 0,
+      person_id:             personId         ?? 0,
+      start_date:            p.start_date     ?? p.started_at ?? '',
+      salary:                p.salary         ?? p.base_salary ?? 0,
+      bonus:                 p.bonus          ?? p.year1_bonus ?? 0,
+      notes:                 p.notes          ?? p.note ?? '',
+      dynamic_fields:        p.dynamic_fields ?? p.custom_fields ?? [],
+      out_of_building_date:  p.out_of_building_date ?? '',
+      first_time_client:     p.first_time_client ?? false,
+    };
+
+    const normalizedJob = job ? {
+      id:               job.id             ?? 0,
+      title:            job.title          ?? job.name ?? '',
+      location:         job.location       ?? job.city ?? '',
+      office_location:  job.office_location ?? '',
+      company_id:       job.company_id     ?? 0,
+      job_owners:       job.job_owners     ?? job.owners ?? [],
+      job_contacts:     job.job_contacts   ?? job.contacts ?? [],
+    } : { id: 0, company_id: 0, job_owners: [], job_contacts: [] };
+
+    const normalizedPerson = {
+      id:                   person.id         ?? 0,
+      full_name:            person.full_name   ?? person.name ?? `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim(),
+      first_name:           person.first_name  ?? '',
+      last_name:            person.last_name   ?? '',
+      emails:               person.emails      ?? (person.email ? [{ email: person.email }] : []),
+      phones:               person.phones      ?? (person.phone ? [{ phone: person.phone }] : []),
+      person_job_profiles:  person.person_job_profiles ?? person.job_profiles ?? [],
+    };
+
+    const normalizedCompany = {
+      id:                   company.id                  ?? 0,
+      name:                 company.name                ?? '',
+      parent_company_name:  company.parent_company_name ?? company.parent_name ?? '',
+      company_addresses:    company.company_addresses   ?? company.addresses   ?? [],
+      company_phones:       company.company_phones      ?? company.phones      ?? [],
+      company_emails:       company.company_emails      ?? company.emails      ?? [],
+      company_people:       company.company_people      ?? company.people      ?? [],
+    };
+
     const invoiceData = mapLoxoToInvoice(
-      placement,
-      job   ?? { id: 0, company_id: 0 },
-      person  ?? { id: 0 },
-      company ?? { id: 0 },
+      normalizedPlacement,
+      normalizedJob,
+      normalizedPerson,
+      normalizedCompany,
     );
 
-    return NextResponse.json({ ok: true, placementId, invoiceData });
+    return NextResponse.json({
+      ok: true,
+      placementId,
+      invoiceData,
+      // Include raw shapes so we can verify field mapping in dev
+      _raw: {
+        placement: rawPlacement,
+        job:       rawJob,
+        person:    rawPerson,
+        company:   rawCompany,
+      },
+    });
+
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[loxo/generate] failed:', msg);

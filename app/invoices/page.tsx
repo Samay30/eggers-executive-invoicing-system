@@ -322,14 +322,14 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     finally { setLoxoDraftsLoading(false); }
   }, []);
 
-  // Fetch historical placements from Loxo — uses cursor-based pagination (scroll_id).
-  // The Loxo API does NOT support page/per_page on the placements endpoint.
-  // Pass scrollId=null to load the first page; pass the cursor from the previous
-  // response to append the next page.
+  // Fetch placements from Loxo — last 30 days, unsent invoices only.
+  // Uses cursor-based pagination (scroll_id). page/per_page cause a 422.
+  // Filtering out approved (already-sent) invoices is done here so the sidebar
+  // only shows actionable placements.
   const loadLoxoPlacements = useCallback(async (scrollId: string | null = null) => {
     setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
     try {
-      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}` : '';
+      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&days=30` : '?days=30';
       const res = await fetch(`/api/loxo/placements${qs}`, { cache: 'no-store' });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
@@ -337,11 +337,11 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       }
       const data = await res.json();
       if (Array.isArray(data.placements)) {
-        setLoxoPlacements((prev) =>
-          scrollId === null ? data.placements : [...prev, ...data.placements]
-        );
+        setLoxoPlacements((prev) => {
+          const incoming = scrollId === null ? data.placements : [...prev, ...data.placements];
+          return incoming;
+        });
         setLoxoTotal(data.total ?? data.placements.length);
-        // Store the cursor for the next "load more" call (null means no more pages)
         setLoxoScrollId(data.scrollId ?? null);
       }
     } catch (err) {
@@ -821,6 +821,11 @@ interface SidebarPanelProps {
 
 function SidebarPanel(p: SidebarPanelProps) {
   const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending').length;
+  // Only show placements where the invoice hasn't been sent yet (not approved)
+  const unsentPlacements = p.loxoPlacements.filter((placement) => {
+    const draft = p.draftsByPlacementId.get(placement.id);
+    return draft?.status !== 'approved';
+  });
   const hasMore = p.loxoPage !== null;
 
   return (
@@ -846,11 +851,11 @@ function SidebarPanel(p: SidebarPanelProps) {
       {p.loxoPlacementsError && (
         <p className="px-[14px] pb-2 text-[11px] text-[var(--red)] leading-relaxed">{p.loxoPlacementsError}</p>
       )}
-      {!p.loxoPlacementsLoading && !p.loxoPlacementsError && p.loxoPlacements.length === 0 && (
+      {!p.loxoPlacementsLoading && !p.loxoPlacementsError && unsentPlacements.length === 0 && (
         <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements found in Loxo.</p>
       )}
 
-      {p.loxoPlacements.map((placement) => {
+      {unsentPlacements.map((placement) => {
         const isActive  = placement.id === p.activeLoxoPlacementId;
         const draft     = p.draftsByPlacementId.get(placement.id);
         const isLoading = p.loadingLoxoDetail && isActive;

@@ -1,10 +1,11 @@
 // app/api/loxo/placements/route.ts
-// Lists recent placements from Loxo (last 7 days by default), filtered client-side.
-// Uses cursor-based pagination (scroll_id) — page/per_page are NOT supported.
+// Lists placed candidates from the last 30 days whose invoices haven't been sent yet.
+// "Not sent" = not in the approved drafts stored in OneDrive (checked client-side in the UI).
+// Uses cursor-based pagination (scroll_id). page/per_page cause a 422 — do not use them.
 //
 // GET /api/loxo/placements
 // GET /api/loxo/placements?scroll_id=<cursor>   — next page
-// GET /api/loxo/placements?days=14              — override lookback window (default 7)
+// GET /api/loxo/placements?days=60              — override lookback (default 30)
 
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -21,17 +22,9 @@ interface LoxoPlacementSummary {
   status?:      string;
   created_at?:  string;
   updated_at?:  string;
-  person?: {
-    id?:        number;
-    name?:      string;
-    full_name?: string;
-  };
-  job?: {
-    id?:     number;
-    title?:  string;
-    company?: { name?: string };
-  };
-  company?: { name?: string };
+  person?: { id?: number; name?: string; full_name?: string; };
+  job?:    { id?: number; title?: string; company?: { name?: string }; };
+  company?: { name?: string; };
 }
 
 interface LoxoPlacementsResponse {
@@ -54,17 +47,15 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = request.nextUrl;
 
-  // Only pass parameters the Loxo API actually accepts
+  // Only pass parameters the Loxo API actually accepts (no page/per_page/query)
   const params = new URLSearchParams();
-
   const scrollId = searchParams.get('scroll_id');
   if (scrollId) params.set('scroll_id', scrollId);
-
   const jobId = searchParams.get('job_id');
   if (jobId) params.set('job_id', jobId);
 
-  // Days lookback for client-side filtering (not sent to Loxo)
-  const days = Math.max(1, Math.min(90, Number(searchParams.get('days') || '7')));
+  // Lookback window — applied client-side after fetch (Loxo rejects date query params)
+  const days    = Math.max(1, Math.min(365, Number(searchParams.get('days') || '30')));
   const sinceMs = Date.now() - days * 24 * 60 * 60 * 1000;
 
   try {
@@ -72,10 +63,7 @@ export async function GET(request: NextRequest) {
     const url = `${BASE}/placements${qs ? `?${qs}` : ''}`;
 
     const res = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept:        'application/json',
-      },
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
       cache: 'no-store',
     });
 
@@ -89,8 +77,8 @@ export async function GET(request: NextRequest) {
     const rawList: LoxoPlacementSummary[] =
       raw.placements ?? raw.data ?? raw.results ?? [];
 
-    // Filter client-side to the lookback window.
-    // A placement with no created_at is always included so we never silently drop records.
+    // Filter to the lookback window (client-side — Loxo doesn't support date query params)
+    // Records with no created_at are always included so we don't silently drop anything
     const filtered = rawList.filter((p) => {
       if (!p.created_at) return true;
       return new Date(p.created_at).getTime() >= sinceMs;
@@ -109,6 +97,7 @@ export async function GET(request: NextRequest) {
       createdAt:        p.created_at ?? '',
     }));
 
+    // Newest first
     placements.sort((a, b) =>
       new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     );
@@ -117,7 +106,6 @@ export async function GET(request: NextRequest) {
       ok:       true,
       placements,
       total:    placements.length,
-      // Return the scroll_id so the caller can fetch more pages if needed
       scrollId: raw.scroll_id ?? null,
     });
 
