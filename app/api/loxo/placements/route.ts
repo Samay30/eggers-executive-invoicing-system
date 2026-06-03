@@ -1,10 +1,10 @@
 // app/api/loxo/placements/route.ts
-// Lists recent placements from Loxo (last 7 days by default).
+// Lists recent placements from Loxo (last 7 days by default), filtered client-side.
 // Uses cursor-based pagination (scroll_id) — page/per_page are NOT supported.
 //
 // GET /api/loxo/placements
 // GET /api/loxo/placements?scroll_id=<cursor>   — next page
-// GET /api/loxo/placements?days=14              — override lookback window
+// GET /api/loxo/placements?days=14              — override lookback window (default 7)
 
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -53,29 +53,24 @@ export async function GET(request: NextRequest) {
   }
 
   const { searchParams } = request.nextUrl;
+
+  // Only pass parameters the Loxo API actually accepts
   const params = new URLSearchParams();
 
-  // Cursor for next page
   const scrollId = searchParams.get('scroll_id');
   if (scrollId) params.set('scroll_id', scrollId);
-
-  // Date filter: Lucene query for created_at >= 7 days ago (or custom days param)
-  // Only apply on the first page (no scroll_id), since Loxo cursor carries the query forward
-  if (!scrollId) {
-    const days = Math.max(1, Math.min(90, Number(searchParams.get('days') || '7')));
-    const since = new Date();
-    since.setDate(since.getDate() - days);
-    // Loxo Lucene date format: YYYY-MM-DD
-    const sinceStr = since.toISOString().split('T')[0];
-    params.set('query', `created_at:[${sinceStr} TO *]`);
-  }
 
   const jobId = searchParams.get('job_id');
   if (jobId) params.set('job_id', jobId);
 
+  // Days lookback for client-side filtering (not sent to Loxo)
+  const days = Math.max(1, Math.min(90, Number(searchParams.get('days') || '7')));
+  const sinceMs = Date.now() - days * 24 * 60 * 60 * 1000;
+
   try {
     const qs  = params.toString();
     const url = `${BASE}/placements${qs ? `?${qs}` : ''}`;
+
     const res = await fetch(url, {
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -94,9 +89,16 @@ export async function GET(request: NextRequest) {
     const rawList: LoxoPlacementSummary[] =
       raw.placements ?? raw.data ?? raw.results ?? [];
 
-    const placements = rawList.map((p) => ({
+    // Filter client-side to the lookback window.
+    // A placement with no created_at is always included so we never silently drop records.
+    const filtered = rawList.filter((p) => {
+      if (!p.created_at) return true;
+      return new Date(p.created_at).getTime() >= sinceMs;
+    });
+
+    const placements = filtered.map((p) => ({
       id:               p.id,
-      jobId:            p.job_id   ?? p.job?.id,
+      jobId:            p.job_id    ?? p.job?.id,
       personId:         p.person_id ?? p.person?.id,
       candidateName:    p.person?.full_name ?? p.person?.name ?? '',
       institutionName:  p.job?.company?.name ?? p.company?.name ?? '',
@@ -112,9 +114,10 @@ export async function GET(request: NextRequest) {
     );
 
     return NextResponse.json({
-      ok: true,
+      ok:       true,
       placements,
-      total:    raw.total ?? raw.total_count ?? placements.length,
+      total:    placements.length,
+      // Return the scroll_id so the caller can fetch more pages if needed
       scrollId: raw.scroll_id ?? null,
     });
 
