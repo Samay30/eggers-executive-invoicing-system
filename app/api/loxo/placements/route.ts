@@ -1,19 +1,16 @@
 // app/api/loxo/placements/route.ts
-// Lists all placements from Loxo using cursor-based pagination (scroll_id).
-// The Loxo placements endpoint does NOT support page/per_page parameters.
-// Use scroll_id returned in each response to fetch the next page.
+// Lists recent placements from Loxo (last 7 days by default).
+// Uses cursor-based pagination (scroll_id) — page/per_page are NOT supported.
 //
 // GET /api/loxo/placements
 // GET /api/loxo/placements?scroll_id=<cursor>   — next page
-// GET /api/loxo/placements?job_id=<id>          — filter by job
-// GET /api/loxo/placements?query=<lucene>       — search
+// GET /api/loxo/placements?days=14              — override lookback window
 
 import { NextRequest, NextResponse } from 'next/server';
 
 const AGENCY_SLUG = process.env.LOXO_AGENCY_SLUG ?? 'eggers-executive-search';
 const BASE        = `https://pod4.app.loxo.co/api/${AGENCY_SLUG}`;
 
-// Shape returned by Loxo's placements list endpoint
 interface LoxoPlacementSummary {
   id:           number;
   job_id?:      number;
@@ -24,7 +21,6 @@ interface LoxoPlacementSummary {
   status?:      string;
   created_at?:  string;
   updated_at?:  string;
-  // Loxo often embeds basic person/job info in the list response
   person?: {
     id?:        number;
     name?:      string;
@@ -44,7 +40,6 @@ interface LoxoPlacementsResponse {
   results?:    LoxoPlacementSummary[];
   total?:      number;
   total_count?: number;
-  // Cursor for the next page — pass back as scroll_id to get more results
   scroll_id?:  string;
 }
 
@@ -58,23 +53,25 @@ export async function GET(request: NextRequest) {
   }
 
   const { searchParams } = request.nextUrl;
-
-  // Build Loxo query params — only the parameters the API actually accepts
   const params = new URLSearchParams();
 
-  // Cursor-based pagination: pass scroll_id to get the next page of results
+  // Cursor for next page
   const scrollId = searchParams.get('scroll_id');
   if (scrollId) params.set('scroll_id', scrollId);
 
-  // Optional filters supported by the Loxo placements endpoint
-  const jobId  = searchParams.get('job_id');
-  if (jobId)  params.set('job_id', jobId);
+  // Date filter: Lucene query for created_at >= 7 days ago (or custom days param)
+  // Only apply on the first page (no scroll_id), since Loxo cursor carries the query forward
+  if (!scrollId) {
+    const days = Math.max(1, Math.min(90, Number(searchParams.get('days') || '7')));
+    const since = new Date();
+    since.setDate(since.getDate() - days);
+    // Loxo Lucene date format: YYYY-MM-DD
+    const sinceStr = since.toISOString().split('T')[0];
+    params.set('query', `created_at:[${sinceStr} TO *]`);
+  }
 
-  const query  = searchParams.get('query');
-  if (query)  params.set('query', query);
-
-  const includeRelated = searchParams.get('include_related_agencies');
-  if (includeRelated) params.set('include_related_agencies', includeRelated);
+  const jobId = searchParams.get('job_id');
+  if (jobId) params.set('job_id', jobId);
 
   try {
     const qs  = params.toString();
@@ -94,11 +91,9 @@ export async function GET(request: NextRequest) {
 
     const raw: LoxoPlacementsResponse = await res.json();
 
-    // Loxo can return the array under different keys — handle all of them
     const rawList: LoxoPlacementSummary[] =
       raw.placements ?? raw.data ?? raw.results ?? [];
 
-    // Normalise into a consistent shape for the UI
     const placements = rawList.map((p) => ({
       id:               p.id,
       jobId:            p.job_id   ?? p.job?.id,
@@ -112,7 +107,6 @@ export async function GET(request: NextRequest) {
       createdAt:        p.created_at ?? '',
     }));
 
-    // Sort newest first
     placements.sort((a, b) =>
       new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     );
@@ -121,7 +115,6 @@ export async function GET(request: NextRequest) {
       ok: true,
       placements,
       total:    raw.total ?? raw.total_count ?? placements.length,
-      // Return the scroll_id so the caller can fetch the next page
       scrollId: raw.scroll_id ?? null,
     });
 

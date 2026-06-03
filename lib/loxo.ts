@@ -8,8 +8,8 @@ const BASE        = `https://pod4.app.loxo.co/api/${AGENCY_SLUG}`;
 
 export interface LoxoPlacement {
   id:                    number;
-  job_id:                number;
-  person_id:             number;
+  job_id?:               number;   // Optional — not always present on the detail record
+  person_id?:            number;   // Optional — guard before use
   start_date?:           string;
   salary?:               number;
   bonus?:                number;
@@ -77,6 +77,8 @@ export async function getPlacement(id: number): Promise<LoxoPlacement> {
   return loxoGet<LoxoPlacement>(`placements/${id}`);
 }
 
+// NOTE: Always check that job_id is defined before calling this.
+// Placements can have no associated job, in which case getJob will 404.
 export async function getJob(id: number): Promise<LoxoJob> {
   return loxoGet<LoxoJob>(`jobs/${id}`);
 }
@@ -106,10 +108,10 @@ export function customField<T>(
 
 // ── List placements (cursor-based pagination) ─────────────────────────
 // The Loxo placements endpoint uses scroll_id for pagination.
-// page/per_page are NOT supported and will cause a 422 error.
+// page/per_page are NOT supported — they cause a 422 error.
 //
-// Pass the scroll_id from the previous response to get the next page.
-// When scroll_id is null/undefined in the response, you've reached the end.
+// Use the `query` param (Lucene syntax) to filter by date, e.g.:
+//   query: 'created_at:[2025-05-01 TO *]'
 export interface LoxoPlacementListItem {
   id:          number;
   job_id?:     number;

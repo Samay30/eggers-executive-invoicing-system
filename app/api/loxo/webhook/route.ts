@@ -5,7 +5,7 @@
 // Flow:
 //   1. Verify webhook secret (optional but recommended)
 //   2. Extract placement_id from payload
-//   3. Fetch all 4 Loxo records → map to PlacementInvoice
+//   3. Fetch Loxo records → map to PlacementInvoice (job/company are optional)
 //   4. Save to loxo_drafts.json in OneDrive so it appears in the sidebar
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -44,24 +44,46 @@ export async function POST(request: NextRequest) {
   console.log('[loxo/webhook] placement_id:', placementId);
 
   try {
-    // Call 1: Placement
     const placement = await getPlacement(placementId);
-    // Call 2: Job
-    const job = await getJob(placement.job_id);
-    // Calls 3 & 4 in parallel
+
+    // job_id is optional — guard before calling getJob to avoid a 404 crash
+    const jobId = placement.job_id;
+    const job = jobId
+      ? await getJob(jobId).catch((err) => {
+          console.warn(`[loxo/webhook] getJob(${jobId}) failed: ${err.message} — continuing`);
+          return null;
+        })
+      : null;
+
+    const companyId = job?.company_id;
+
     const [person, company] = await Promise.all([
-      getPerson(placement.person_id),
-      getCompany(job.company_id),
+      placement.person_id
+        ? getPerson(placement.person_id).catch((err) => {
+            console.warn(`[loxo/webhook] getPerson failed: ${err.message}`);
+            return null;
+          })
+        : Promise.resolve(null),
+      companyId
+        ? getCompany(companyId).catch((err) => {
+            console.warn(`[loxo/webhook] getCompany failed: ${err.message}`);
+            return null;
+          })
+        : Promise.resolve(null),
     ]);
 
-    const invoiceData = mapLoxoToInvoice(placement, job, person, company);
+    const invoiceData = mapLoxoToInvoice(
+      placement,
+      job     ?? { id: 0, company_id: 0 },
+      person  ?? { id: 0 },
+      company ?? { id: 0 },
+    );
 
-    // Build the draft entry — shape matches what the sidebar expects
     const draft = {
       id:              `loxo_${placementId}`,
       placementId,
       source:          'loxo_webhook',
-      status:          'pending',                          // pending = not yet submitted
+      status:          'pending',
       createdAt:       new Date().toISOString(),
       candidateFullName:   invoiceData.candidateFullName   ?? '',
       institutionName:     invoiceData.institutionName     ?? '',
@@ -71,12 +93,10 @@ export async function POST(request: NextRequest) {
         invoiceData.contractType === 'contingent'
           ? invoiceData.contingent?.invoiceAmount ?? 0
           : invoiceData.retained?.invoiceAmount   ?? 0,
-      invoiceData, // full PlacementInvoice — loaded when recruiter clicks the draft
+      invoiceData,
     };
 
     const drafts = await readLoxoDrafts();
-
-    // Deduplicate by placementId — replace if webhook fires twice
     const deduped = (drafts as typeof draft[]).filter(
       (d) => d.placementId !== placementId
     );
