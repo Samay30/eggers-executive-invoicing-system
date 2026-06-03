@@ -1,12 +1,11 @@
 // app/api/loxo/generate/route.ts
 // GET /api/loxo/generate?placementId=12345
 //
-// Fetches all Loxo records for a placement and maps to PlacementInvoice.
-// Also returns rawLoxo in the response so the UI can show what Loxo actually sent
-// (useful for diagnosing empty fields).
+// Fetches all Loxo records and maps to PlacementInvoice.
+// Accepts hint_* params as fallbacks when API fields are missing
+// (e.g. when job_id is absent, hint_institution fills institutionName).
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getJob, getPerson, getCompany } from '@/lib/loxo';
 import { mapLoxoToInvoice } from '@/lib/loxoMapper';
 
 export const runtime = 'nodejs';
@@ -29,25 +28,33 @@ async function loxoFetch(path: string) {
 }
 
 export async function GET(request: NextRequest) {
-  const placementId = Number(request.nextUrl.searchParams.get('placementId'));
+  const sp = request.nextUrl.searchParams;
+  const placementId = Number(sp.get('placementId'));
   if (!placementId) return NextResponse.json({ error: 'placementId is required' }, { status: 400 });
 
   const apiKey = process.env.LOXO_API_KEY;
   if (!apiKey) return NextResponse.json({ error: 'LOXO_API_KEY not configured' }, { status: 500 });
 
+  // Hint params — pre-filled from the placements list summary, used as fallbacks
+  const hints = {
+    institution:   sp.get('hint_institution')  ?? '',
+    candidateName: sp.get('hint_candidate')    ?? '',
+    jobTitle:      sp.get('hint_job_title')    ?? '',
+    startDate:     sp.get('hint_start_date')   ?? '',
+  };
+
   try {
-    // Fetch the raw placement — keep as unknown so we can inspect real shape
+    // 1. Fetch raw placement
     const rawPlacement = await loxoFetch(`placements/${placementId}`);
     console.log('[loxo/generate] raw placement:', JSON.stringify(rawPlacement, null, 2));
 
-    // Loxo may wrap the record: { placement: {...} } or return it directly
+    // Loxo may wrap: { placement: {...} } or return object directly
     const p = rawPlacement?.placement ?? rawPlacement;
 
-    // Extract IDs — handle both top-level and nested shapes
     const jobId    = p.job_id    ?? p.job?.id    ?? null;
     const personId = p.person_id ?? p.person?.id ?? null;
 
-    // Fetch job (required for company_id, job title, recruiters)
+    // 2. Fetch job
     const rawJob = jobId
       ? await loxoFetch(`jobs/${jobId}`).catch((err: Error) => {
           console.warn(`[loxo/generate] getJob(${jobId}) failed:`, err.message);
@@ -56,10 +63,10 @@ export async function GET(request: NextRequest) {
       : null;
     console.log('[loxo/generate] raw job:', JSON.stringify(rawJob, null, 2));
 
-    const job = rawJob?.job ?? rawJob;
+    const job       = rawJob?.job ?? rawJob;
     const companyId = job?.company_id ?? null;
 
-    // Fetch person and company in parallel
+    // 3. Fetch person + company in parallel
     const [rawPerson, rawCompany] = await Promise.all([
       personId
         ? loxoFetch(`people/${personId}`).catch((err: Error) => {
@@ -77,53 +84,55 @@ export async function GET(request: NextRequest) {
     console.log('[loxo/generate] raw person:', JSON.stringify(rawPerson, null, 2));
     console.log('[loxo/generate] raw company:', JSON.stringify(rawCompany, null, 2));
 
-    // Unwrap if Loxo wraps in a keyed object
-    const person  = rawPerson?.person   ?? rawPerson  ?? { id: 0 };
-    const company = rawCompany?.company ?? rawCompany ?? { id: 0 };
+    const person  = rawPerson?.person   ?? rawPerson  ?? {};
+    const company = rawCompany?.company ?? rawCompany ?? {};
 
-    // Build a normalised placement object that mapLoxoToInvoice can consume
-    // Merge top-level fields with any embedded person/job data from the list endpoint
+    // 4. Normalize — fall back to hints when API fields are empty
     const normalizedPlacement = {
-      id:                    p.id             ?? placementId,
-      job_id:                jobId            ?? 0,
-      person_id:             personId         ?? 0,
-      start_date:            p.start_date     ?? p.started_at ?? '',
-      salary:                p.salary         ?? p.base_salary ?? 0,
-      bonus:                 p.bonus          ?? p.year1_bonus ?? 0,
-      notes:                 p.notes          ?? p.note ?? '',
-      dynamic_fields:        p.dynamic_fields ?? p.custom_fields ?? [],
-      out_of_building_date:  p.out_of_building_date ?? '',
-      first_time_client:     p.first_time_client ?? false,
+      id:                   p.id             ?? placementId,
+      job_id:               jobId            ?? 0,
+      person_id:            personId         ?? 0,
+      start_date:           p.start_date     ?? p.started_at ?? hints.startDate ?? '',
+      salary:               p.salary         ?? p.base_salary ?? 0,
+      bonus:                p.bonus          ?? p.year1_bonus ?? 0,
+      notes:                p.notes          ?? p.note ?? '',
+      dynamic_fields:       p.dynamic_fields ?? p.custom_fields ?? [],
+      out_of_building_date: p.out_of_building_date ?? '',
+      first_time_client:    p.first_time_client ?? false,
     };
 
-    const normalizedJob = job ? {
-      id:               job.id             ?? 0,
-      title:            job.title          ?? job.name ?? '',
-      location:         job.location       ?? job.city ?? '',
-      office_location:  job.office_location ?? '',
-      company_id:       job.company_id     ?? 0,
-      job_owners:       job.job_owners     ?? job.owners ?? [],
-      job_contacts:     job.job_contacts   ?? job.contacts ?? [],
-    } : { id: 0, company_id: 0, job_owners: [], job_contacts: [] };
+    const normalizedJob = {
+      id:              job?.id              ?? 0,
+      title:           job?.title           ?? job?.name ?? hints.jobTitle,
+      location:        job?.location        ?? job?.city ?? '',
+      office_location: job?.office_location ?? '',
+      company_id:      job?.company_id      ?? 0,
+      job_owners:      job?.job_owners      ?? job?.owners    ?? [],
+      job_contacts:    job?.job_contacts    ?? job?.contacts  ?? [],
+    };
 
     const normalizedPerson = {
-      id:                   person.id         ?? 0,
-      full_name:            person.full_name   ?? person.name ?? `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim(),
-      first_name:           person.first_name  ?? '',
-      last_name:            person.last_name   ?? '',
-      emails:               person.emails      ?? (person.email ? [{ email: person.email }] : []),
-      phones:               person.phones      ?? (person.phone ? [{ phone: person.phone }] : []),
-      person_job_profiles:  person.person_job_profiles ?? person.job_profiles ?? [],
+      id:                  person?.id         ?? 0,
+      full_name:           person?.full_name   ?? person?.name
+                           ?? (person?.first_name || person?.last_name
+                               ? `${person?.first_name ?? ''} ${person?.last_name ?? ''}`.trim()
+                               : hints.candidateName),
+      first_name:          person?.first_name  ?? '',
+      last_name:           person?.last_name   ?? '',
+      emails:              person?.emails      ?? (person?.email ? [{ email: person.email }] : []),
+      phones:              person?.phones      ?? (person?.phone ? [{ phone: person.phone }] : []),
+      person_job_profiles: person?.person_job_profiles ?? person?.job_profiles ?? [],
     };
 
     const normalizedCompany = {
-      id:                   company.id                  ?? 0,
-      name:                 company.name                ?? '',
-      parent_company_name:  company.parent_company_name ?? company.parent_name ?? '',
-      company_addresses:    company.company_addresses   ?? company.addresses   ?? [],
-      company_phones:       company.company_phones      ?? company.phones      ?? [],
-      company_emails:       company.company_emails      ?? company.emails      ?? [],
-      company_people:       company.company_people      ?? company.people      ?? [],
+      id:                  company?.id                  ?? 0,
+      // Use hint_institution when company fetch failed (job_id missing or 404)
+      name:                company?.name                ?? hints.institution,
+      parent_company_name: company?.parent_company_name ?? company?.parent_name ?? '',
+      company_addresses:   company?.company_addresses   ?? company?.addresses   ?? [],
+      company_phones:      company?.company_phones      ?? company?.phones      ?? [],
+      company_emails:      company?.company_emails      ?? company?.emails      ?? [],
+      company_people:      company?.company_people      ?? company?.people      ?? [],
     };
 
     const invoiceData = mapLoxoToInvoice(
@@ -137,13 +146,7 @@ export async function GET(request: NextRequest) {
       ok: true,
       placementId,
       invoiceData,
-      // Include raw shapes so we can verify field mapping in dev
-      _raw: {
-        placement: rawPlacement,
-        job:       rawJob,
-        person:    rawPerson,
-        company:   rawCompany,
-      },
+      _raw: { placement: rawPlacement, job: rawJob, person: rawPerson, company: rawCompany },
     });
 
   } catch (err) {

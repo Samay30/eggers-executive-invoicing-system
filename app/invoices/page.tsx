@@ -322,10 +322,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     finally { setLoxoDraftsLoading(false); }
   }, []);
 
-  // Fetch placements from Loxo — last 30 days, unsent invoices only.
-  // Uses cursor-based pagination (scroll_id). page/per_page cause a 422.
-  // Filtering out approved (already-sent) invoices is done here so the sidebar
-  // only shows actionable placements.
+  // Fetch placements from Loxo — last 30 days, cursor-based pagination.
+  // page/per_page cause a 422; scroll_id is the correct pagination param.
   const loadLoxoPlacements = useCallback(async (scrollId: string | null = null) => {
     setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
     try {
@@ -337,10 +335,9 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       }
       const data = await res.json();
       if (Array.isArray(data.placements)) {
-        setLoxoPlacements((prev) => {
-          const incoming = scrollId === null ? data.placements : [...prev, ...data.placements];
-          return incoming;
-        });
+        setLoxoPlacements((prev) =>
+          scrollId === null ? data.placements : [...prev, ...data.placements]
+        );
         setLoxoTotal(data.total ?? data.placements.length);
         setLoxoScrollId(data.scrollId ?? null);
       }
@@ -444,8 +441,17 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     setActiveInvoice(null);
 
     try {
-      // Uses the existing /api/loxo/generate endpoint — fetches all 4 records
-      const res = await fetch(`/api/loxo/generate?placementId=${placement.id}`);
+      // Uses the existing /api/loxo/generate endpoint — fetches all 4 records.
+      // Pass summary fields as hints so the server can fall back to them if
+      // the full API fetch (e.g. getJob) fails or returns empty data.
+      const hintParams = new URLSearchParams({
+        placementId:      String(placement.id),
+        hint_institution: placement.institutionName ?? '',
+        hint_candidate:   placement.candidateName   ?? '',
+        hint_job_title:   placement.jobTitle        ?? '',
+        hint_start_date:  placement.startDate       ?? '',
+      });
+      const res = await fetch(`/api/loxo/generate?${hintParams.toString()}`);
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
         throw new Error(e.error || `Failed (${res.status})`);
@@ -821,7 +827,7 @@ interface SidebarPanelProps {
 
 function SidebarPanel(p: SidebarPanelProps) {
   const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending').length;
-  // Only show placements where the invoice hasn't been sent yet (not approved)
+  // Only show placements where the invoice hasn't been sent yet
   const unsentPlacements = p.loxoPlacements.filter((placement) => {
     const draft = p.draftsByPlacementId.get(placement.id);
     return draft?.status !== 'approved';
