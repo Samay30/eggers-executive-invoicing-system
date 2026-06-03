@@ -220,7 +220,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [loxoPlacements, setLoxoPlacements]           = useState<LoxoPlacementSummary[]>([]);
   const [loxoPlacementsLoading, setLoxoPlacementsLoading] = useState(false);
   const [loxoPlacementsError, setLoxoPlacementsError]     = useState<string | null>(null);
-  const [loxoPage, setLoxoPage]                     = useState(1);
+  const [loxoScrollId, setLoxoScrollId]             = useState<string | null>(null);
   const [loxoTotal, setLoxoTotal]                   = useState(0);
   const [activeLoxoPlacementId, setActiveLoxoPlacementId] = useState<number | null>(null);
   const [loadingLoxoDetail, setLoadingLoxoDetail]   = useState(false);
@@ -322,11 +322,15 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     finally { setLoxoDraftsLoading(false); }
   }, []);
 
-  // Fetch historical placements from Loxo — lightweight list, no detail calls
-  const loadLoxoPlacements = useCallback(async (page = 1) => {
+  // Fetch historical placements from Loxo — uses cursor-based pagination (scroll_id).
+  // The Loxo API does NOT support page/per_page on the placements endpoint.
+  // Pass scrollId=null to load the first page; pass the cursor from the previous
+  // response to append the next page.
+  const loadLoxoPlacements = useCallback(async (scrollId: string | null = null) => {
     setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
     try {
-      const res = await fetch(`/api/loxo/placements?page=${page}&per_page=50`, { cache: 'no-store' });
+      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}` : '';
+      const res = await fetch(`/api/loxo/placements${qs}`, { cache: 'no-store' });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
         throw new Error(e.error || `Failed (${res.status})`);
@@ -334,10 +338,11 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       const data = await res.json();
       if (Array.isArray(data.placements)) {
         setLoxoPlacements((prev) =>
-          page === 1 ? data.placements : [...prev, ...data.placements]
+          scrollId === null ? data.placements : [...prev, ...data.placements]
         );
         setLoxoTotal(data.total ?? data.placements.length);
-        setLoxoPage(page);
+        // Store the cursor for the next "load more" call (null means no more pages)
+        setLoxoScrollId(data.scrollId ?? null);
       }
     } catch (err) {
       setLoxoPlacementsError(err instanceof Error ? err.message : 'Could not load Loxo placements');
@@ -356,7 +361,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   useEffect(() => {
     loadOneDriveFiles();
     loadLoxoDrafts();
-    loadLoxoPlacements(1);
+    loadLoxoPlacements(null);
     loadLog();
   }, [loadOneDriveFiles, loadLoxoDrafts, loadLoxoPlacements, loadLog]);
 
@@ -683,9 +688,9 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           activeLoxoPlacementId={activeLoxoPlacementId} loadingLoxoDetail={loadingLoxoDetail}
           onLoxoPlacementSelect={handleLoxoPlacementSelect}
           draftsByPlacementId={draftsByPlacementId}
-          loxoPage={loxoPage} loxoTotal={loxoTotal}
-          onLoxoLoadMore={() => loadLoxoPlacements(loxoPage + 1)}
-          onLoxoPlacementsRefresh={() => loadLoxoPlacements(1)}
+          loxoPage={loxoScrollId} loxoTotal={loxoTotal}
+          onLoxoLoadMore={() => loadLoxoPlacements(loxoScrollId)}
+          onLoxoPlacementsRefresh={() => loadLoxoPlacements(null)}
           // Local uploads
           invoices={invoices} activeLocalId={activeId}
           onLocalSelect={handleLocalSelect} onDelete={handleDelete}
@@ -806,7 +811,7 @@ interface SidebarPanelProps {
   activeLoxoPlacementId: number | null; loadingLoxoDetail: boolean;
   onLoxoPlacementSelect: (p: LoxoPlacementSummary) => void;
   draftsByPlacementId: Map<number, LoxoDraft>;
-  loxoPage: number; loxoTotal: number;
+  loxoPage: string | null; loxoTotal: number;
   onLoxoLoadMore: () => void; onLoxoPlacementsRefresh: () => void;
   invoices: PlacementInvoice[]; activeLocalId: string;
   onLocalSelect: (id: string) => void; onDelete: (id: string) => void;
@@ -816,7 +821,7 @@ interface SidebarPanelProps {
 
 function SidebarPanel(p: SidebarPanelProps) {
   const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending').length;
-  const hasMore = p.loxoPlacements.length < p.loxoTotal;
+  const hasMore = p.loxoPage !== null;
 
   return (
     <div className="border-r border-[var(--border)] bg-white overflow-y-auto flex flex-col h-full text-left">
