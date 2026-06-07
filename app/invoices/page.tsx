@@ -44,6 +44,14 @@ interface LoxoDraft {
   deletedReason?: 'user' | 'loxo_removed' | 'not_hired';
 }
 
+// Placements must be at least this old before the portal surfaces them
+// (matches the server-side minAgeDays default in /api/loxo/placements).
+const MIN_PLACEMENT_AGE_DAYS = 7;
+function isAgedEnough(iso?: string): boolean {
+  if (!iso) return true;
+  return Date.now() - new Date(iso).getTime() >= MIN_PLACEMENT_AGE_DAYS * 24 * 60 * 60 * 1000;
+}
+
 // What the delete-confirmation modal is acting on
 interface DeleteTarget {
   kind:     'upload' | 'onedrive' | 'loxo';
@@ -879,7 +887,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             <EmptyState
               onPickFile={() => fileInputRef.current?.click()}
               isSubmitter={isSubmitter}
-              pendingLoxoCount={loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted).length}
+              pendingLoxoCount={loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted && isAgedEnough(d.createdAt)).length}
               loxoPlacementsCount={loxoPlacements.length}
             />
           ) : (
@@ -1021,7 +1029,7 @@ interface SidebarPanelProps {
 }
 
 function SidebarPanel(p: SidebarPanelProps) {
-  const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted).length;
+  const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted && isAgedEnough(d.createdAt)).length;
   // Only show placements where the invoice hasn't been sent yet and the
   // draft wasn't deleted (deleted ones live in the Deleted section below)
   const unsentPlacements = p.loxoPlacements.filter((placement) => {

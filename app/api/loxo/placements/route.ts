@@ -59,6 +59,13 @@ export async function GET(request: NextRequest) {
   const days    = Math.max(1, Math.min(365, Number(searchParams.get('days') || '30')));
   const sinceMs = Date.now() - days * 24 * 60 * 60 * 1000;
 
+  // Minimum age — placements must be at least this old to show (default 7
+  // days). Gives Loxo data a settling period: accidental stage moves get
+  // reverted before the placement ever reaches the invoice portal.
+  // Override with ?minAgeDays=0 to show brand-new placements too.
+  const minAgeDays = Math.max(0, Math.min(365, Number(searchParams.get('minAgeDays') ?? '7')));
+  const maxMs      = Date.now() - minAgeDays * 24 * 60 * 60 * 1000;
+
   try {
     const qs  = params.toString();
     const url = `${BASE}/placements${qs ? `?${qs}` : ''}`;
@@ -78,11 +85,12 @@ export async function GET(request: NextRequest) {
     const rawList: LoxoPlacementSummary[] =
       raw.placements ?? raw.data ?? raw.results ?? [];
 
-    // Filter to the lookback window (client-side — Loxo doesn't support date query params)
+    // Filter to the window: within the lookback AND at least minAgeDays old.
     // Records with no created_at are always included so we don't silently drop anything
     const filtered = rawList.filter((p) => {
       if (!p.created_at) return true;
-      return new Date(p.created_at).getTime() >= sinceMs;
+      const t = new Date(p.created_at).getTime();
+      return t >= sinceMs && t <= maxMs;
     });
 
     // ── Verify each candidate is CURRENTLY hired on that job ────────
