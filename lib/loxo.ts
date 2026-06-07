@@ -96,62 +96,143 @@ export async function getCompany(id: number): Promise<LoxoCompany> {
 // Hired stage — but the record survives if they're later moved back
 // (e.g. to Rejected). So a placement existing does NOT mean the person
 // is currently hired. The authoritative signal is the candidacy's
-// current workflow stage on that job: GET jobs/{job_id}/candidates/{person_id}.
-
-export async function getJobCandidate(jobId: number, personId: number): Promise<Record<string, unknown>> {
-  return loxoGet<Record<string, unknown>>(`jobs/${jobId}/candidates/${personId}`);
-}
-
-// Look up a person's candidacies on a job via the candidates INDEX
-// endpoint with its person_id filter. This is the reliable lookup —
-// the show endpoint's {id} is the candidacy id (not the person id),
-// so fetching it with a person id 404s even for real candidates.
-export async function listJobCandidacies(jobId: number, personId: number): Promise<unknown[]> {
-  const raw = await loxoGet<unknown>(`jobs/${jobId}/candidates?person_id=${personId}&per_page=50`);
-  if (Array.isArray(raw)) return raw;
-  if (raw && typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>;
-    for (const key of ['candidates', 'results', 'data', 'items']) {
-      if (Array.isArray(obj[key])) return obj[key] as unknown[];
-    }
-  }
-  return [];
-}
+// current workflow stage on that job.
+//
+// Two Loxo quirks this code handles:
+//  1. Stages are often stored as numeric IDs (workflow_stage_id), not
+//     names — so we load the id→name dictionaries from the
+//     workflow_stages and activity_types endpoints (cached 10 min).
+//  2. Query-param filters on the candidates endpoint can't be trusted,
+//     so we fetch the job's candidate list and match the person locally.
 
 export type HiredVerdict = 'hired' | 'not_hired' | 'unknown';
 
-const HIRED_RE = /hire|placed|placement/i;
+const HIRED_RE      = /hire|placed|placement/i;
+const STAGE_KEYS    = /(workflow_stage|pipeline_stage|job_stage|(^|_)stage(_id|_name)?$)/i;
+const ACTIVITY_KEYS = /(activity_type|latest_activity)/i;
 
-// Pull stage-ish names out of a candidacy payload without assuming an
-// exact schema (Loxo's OpenAPI spec doesn't publish response shapes).
-// Explicit stage fields are authoritative; activity-type names are only
-// used as a POSITIVE signal (latest activity can be "Left Voicemail"
-// while the stage is Hired, so activities must never count against).
+// — Stage name dictionaries (id → name), cached per server instance —
+export interface LoxoStageDict {
+  workflow: Map<number, string>;
+  activity: Map<number, string>;
+}
+let stageDictCache: { dict: LoxoStageDict; at: number } | null = null;
+
+async function fetchNameMap(path: string, listKeys: string[]): Promise<Map<number, string>> {
+  const map = new Map<number, string>();
+  try {
+    const raw = await loxoGet<unknown>(path);
+    let list: unknown[] = Array.isArray(raw) ? raw : [];
+    if (!Array.isArray(raw) && raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      for (const k of listKeys) {
+        if (Array.isArray(obj[k])) { list = obj[k] as unknown[]; break; }
+      }
+    }
+    for (const item of list) {
+      const it = item as Record<string, unknown> | null;
+      if (it && it.id != null && typeof it.name === 'string') map.set(Number(it.id), it.name);
+    }
+  } catch (err) {
+    console.warn(`[loxo] could not load ${path}:`, err instanceof Error ? err.message : err);
+  }
+  return map;
+}
+
+export async function getStageDictionaries(): Promise<LoxoStageDict> {
+  if (stageDictCache && Date.now() - stageDictCache.at < 10 * 60 * 1000) return stageDictCache.dict;
+  const [workflow, activity] = await Promise.all([
+    fetchNameMap('workflow_stages', ['workflow_stages', 'results', 'data', 'items']),
+    fetchNameMap('activity_types',  ['activity_types',  'results', 'data', 'items']),
+  ]);
+  const dict = { workflow, activity };
+  stageDictCache = { dict, at: Date.now() };
+  return dict;
+}
+
+// — Candidate list for a job (paginated, capped) —
+export async function getJobCandidates(jobId: number): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = [];
+  let scrollId: string | undefined;
+  for (let page = 0; page < 4; page++) {
+    const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}` : '';
+    const raw = await loxoGet<unknown>(`jobs/${jobId}/candidates${qs}`);
+    let list: unknown[] = Array.isArray(raw) ? raw : [];
+    let next: string | undefined;
+    if (!Array.isArray(raw) && raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      for (const k of ['candidates', 'results', 'data', 'items']) {
+        if (Array.isArray(obj[k])) { list = obj[k] as unknown[]; break; }
+      }
+      if (typeof obj.scroll_id === 'string' && obj.scroll_id) next = obj.scroll_id;
+    }
+    out.push(...(list.filter((x) => x && typeof x === 'object') as Record<string, unknown>[]));
+    if (!next || list.length === 0 || out.length >= 200) break;
+    scrollId = next;
+  }
+  return out;
+}
+
+function candidacyBelongsTo(c: Record<string, unknown>, personId: number): boolean {
+  if (Number(c.person_id) === personId) return true;
+  const person = c.person as Record<string, unknown> | undefined;
+  if (person && Number(person.id) === personId) return true;
+  return false;
+}
+
+// — Generic scanners (schema-agnostic; Loxo doesn't publish shapes) —
 function collectNames(obj: unknown, keys: RegExp, depth = 0): string[] {
   if (!obj || typeof obj !== 'object' || depth > 3) return [];
   const out: string[] = [];
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
     if (keys.test(k)) {
       if (typeof v === 'string') out.push(v);
-      else if (v && typeof v === 'object' && typeof (v as any).name === 'string') out.push((v as any).name);
+      else if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).name === 'string') {
+        out.push((v as Record<string, unknown>).name as string);
+      }
     }
     if (v && typeof v === 'object') out.push(...collectNames(v, keys, depth + 1));
   }
   return out;
 }
 
-export function assessCandidacy(candidacy: unknown): { verdict: HiredVerdict; stageNames: string[] } {
-  const stageNames    = collectNames(candidacy, /(workflow_stage|pipeline_stage|^stage$|stage_name|job_stage)/i);
-  const activityNames = collectNames(candidacy, /(activity_type|latest_activity)/i);
+function collectIds(obj: unknown, keys: RegExp, depth = 0): number[] {
+  if (!obj || typeof obj !== 'object' || depth > 3) return [];
+  const out: number[] = [];
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (keys.test(k)) {
+      if (typeof v === 'number') out.push(v);
+      else if (v && typeof v === 'object') {
+        const vo = v as Record<string, unknown>;
+        if (typeof vo.id === 'number' && typeof vo.name !== 'string') out.push(vo.id);
+      }
+    }
+    if (v && typeof v === 'object') out.push(...collectIds(v, keys, depth + 1));
+  }
+  return out;
+}
+
+// Assess a single candidacy. Explicit stage fields are authoritative;
+// activity-type names are only a POSITIVE signal (latest activity can be
+// "Left Voicemail" while the stage is Hired, so activities must never
+// count against a candidate).
+export function assessCandidacy(candidacy: unknown, dict?: LoxoStageDict): { verdict: HiredVerdict; stageNames: string[]; activityNames: string[] } {
+  const stageNames = [
+    ...collectNames(candidacy, STAGE_KEYS),
+    ...collectIds(candidacy, STAGE_KEYS).map((id) => dict?.workflow.get(id)).filter((n): n is string => !!n),
+  ];
+  const activityNames = [
+    ...collectNames(candidacy, ACTIVITY_KEYS),
+    ...collectIds(candidacy, ACTIVITY_KEYS).map((id) => dict?.activity.get(id)).filter((n): n is string => !!n),
+  ];
 
   if ([...stageNames, ...activityNames].some((n) => HIRED_RE.test(n))) {
-    return { verdict: 'hired', stageNames };
+    return { verdict: 'hired', stageNames, activityNames };
   }
   if (stageNames.length > 0) {
-    // We positively found the current stage and it isn't Hired/Placed
-    return { verdict: 'not_hired', stageNames };
+    return { verdict: 'not_hired', stageNames, activityNames };
   }
-  return { verdict: 'unknown', stageNames: activityNames };
+  return { verdict: 'unknown', stageNames, activityNames };
 }
 
 // Verify whether a placement's candidate is CURRENTLY hired on that job.
@@ -164,27 +245,38 @@ export async function checkPlacementHired(p: {
   if (!p.job_id || !p.person_id) {
     return { verdict: 'unknown', detail: 'placement has no job_id/person_id' };
   }
-  let candidacies: unknown[];
+
+  let candidates: Record<string, unknown>[];
+  let dict: LoxoStageDict;
   try {
-    candidacies = await listJobCandidacies(p.job_id, p.person_id);
+    [candidates, dict] = await Promise.all([
+      getJobCandidates(p.job_id),
+      getStageDictionaries(),
+    ]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { verdict: 'unknown', detail: `candidacy lookup failed: ${msg}` };
   }
 
-  if (candidacies.length === 0) {
-    // Lookup SUCCEEDED and the person has no candidacy on this job —
+  if (candidates.length === 0) {
+    // Could be an empty job OR an unexpected response shape — don't guess
+    return { verdict: 'unknown', detail: 'job candidate list came back empty' };
+  }
+
+  const mine = candidates.filter((c) => candidacyBelongsTo(c, p.person_id as number));
+  if (mine.length === 0) {
+    // The job HAS candidates and this person isn't among them —
     // they were removed from the job's pipeline entirely.
-    return { verdict: 'not_hired', detail: 'no candidacy on job (removed from pipeline)' };
+    return { verdict: 'not_hired', detail: `person not on job pipeline (${candidates.length} candidates checked)` };
   }
 
   // A person can have multiple candidacy entries; hired on ANY counts.
   let sawExplicitStage = false;
   const allNames: string[] = [];
-  for (const c of candidacies) {
-    const { verdict, stageNames } = assessCandidacy(c);
-    allNames.push(...stageNames);
-    if (verdict === 'hired')     return { verdict: 'hired', detail: stageNames.join(', ') || 'hired signal' };
+  for (const c of mine) {
+    const { verdict, stageNames, activityNames } = assessCandidacy(c, dict);
+    allNames.push(...stageNames, ...activityNames);
+    if (verdict === 'hired')     return { verdict: 'hired', detail: [...stageNames, ...activityNames].join(', ') || 'hired signal' };
     if (verdict === 'not_hired') sawExplicitStage = true;
   }
   if (sawExplicitStage) {

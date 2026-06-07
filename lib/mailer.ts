@@ -120,7 +120,7 @@ export interface CalendarInviteInput {
 }
 
 export function getCalendarInviteRecipient(): string {
-  return (process.env.CALENDAR_INVITE_TO || 'jason@eggersexecutivesearch.com').trim();
+  return (process.env.CALENDAR_INVITE_TO || 'jasone@eggersesearch.com').trim();
 }
 
 function icsEscape(s: string): string {

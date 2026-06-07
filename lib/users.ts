@@ -23,14 +23,14 @@ export const USERS: User[] = [
   {
     username: 'aaron',
     name: 'Aaron Rider',
-    email: 'aaron@eggersexecutivesearch.com',
+    email: 'aaronr@eggersesearch.com',
     role: 'submitter',
     passwordHashEnvKey: 'AUTH_AARON_PASSWORD_HASH',
   },
   {
     username: 'jasone@eggersesearch.com',
     name: 'Jason Eggers',
-    email: 'jason@eggersexecutivesearch.com',
+    email: 'jasone@eggersesearch.com',
     role: 'submitter',
     passwordHashEnvKey: 'AUTH_JASON_PASSWORD_HASH',
   },

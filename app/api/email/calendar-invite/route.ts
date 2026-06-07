@@ -8,7 +8,7 @@
 // recipient's calendar (tentative, with Accept/Decline buttons) —
 // no .ics file download, nothing opening in Apple Calendar.
 //
-// Recipient defaults to jason@eggersexecutivesearch.com and can be
+// Recipient defaults to jasone@eggersesearch.com and can be
 // overridden with the CALENDAR_INVITE_TO env var.
 
 import { NextRequest, NextResponse } from 'next/server';

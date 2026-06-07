@@ -3,8 +3,8 @@
 // recipient lists from a PlacementInvoice.
 //
 // EMAIL ROUTING — INTERNAL ONLY:
-//   TO:  aaron@eggersexecutivesearch.com  (Aaron Rider)
-//   CC:  jason@eggersexecutivesearch.com  (Jason Eggers)
+//   TO:  aaronr@eggersesearch.com  (Aaron Rider)
+//   CC:  jasone@eggersesearch.com  (Jason Eggers)
 //   CC:  the recruiter(s) on the placement
 //   NO external emails — AP contact, hiring officials, bank contacts are NOT emailed
 
@@ -15,9 +15,9 @@ import {
 } from './types';
 
 // ── Internal recipients (always included) ───────────────────────────
-const TO_RECIPIENT  = { email: 'aaron@eggersexecutivesearch.com',  name: 'Aaron Rider (Managing Partner)' };
+const TO_RECIPIENT  = { email: 'aaronr@eggersesearch.com',  name: 'Aaron Rider (Managing Partner)' };
 const CC_RECIPIENTS = [
-  { email: 'jason@eggersexecutivesearch.com', name: 'Jason Eggers (Owner/President)' },
+  { email: 'jasone@eggersesearch.com', name: 'Jason Eggers (Owner/President)' },
 ];
 
 const INTERNAL_EMAILS = new Set([
