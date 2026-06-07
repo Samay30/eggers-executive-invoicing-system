@@ -22,7 +22,6 @@ import { LogEntry, buildLogEntry, indexByFileId } from '@/lib/log';
 import { useAuth, AuthLoadingScreen } from '@/hooks/useAuth';
 import Toast from '@/components/ui/Toast';
 import Modal from '@/components/ui/Modal';
-import emailjs from '@emailjs/browser';
 
 // ── Types ─────────────────────────────────────────────────────────────
 
@@ -54,57 +53,29 @@ interface LoxoPlacementSummary {
   createdAt:       string;
 }
 
-// ── Calendar invite generator ─────────────────────────────────────────
-function generateAndDownloadICS(invoice: PlacementInvoice, invoiceAmount: number): void {
-  function toICSDate(iso: string): string {
-    if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso.replace(/-/g, '');
-    return new Date().toISOString().split('T')[0].replace(/-/g, '');
+// ── Calendar invite (Outlook) ─────────────────────────────────────────
+// On approval, the server emails a meeting request (ICS, method=REQUEST)
+// to Jason's Outlook for the candidate's official start date.
+// See app/api/email/calendar-invite/route.ts.
+async function sendOutlookCalendarInvite(invoice: PlacementInvoice, invoiceAmount: number): Promise<void> {
+  const res = await fetch('/api/email/calendar-invite', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      invoiceId:          invoice.id,
+      candidateFullName:  invoice.candidateFullName,
+      newPosition:        invoice.newPosition,
+      institutionName:    invoice.institutionName,
+      bankLocationMarket: invoice.bankLocationMarket,
+      officialStartDate:  invoice.officialStartDate,
+      approvedBy:         invoice.approvedBy || 'Adrian',
+      invoiceAmount,
+    }),
+  });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    throw new Error(d.error || 'Calendar invite send failed');
   }
-  function toICSTimestamp(date: Date): string {
-    return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  }
-  const startDate  = toICSDate(invoice.officialStartDate);
-  const endDateObj = new Date(
-    parseInt(startDate.slice(0, 4)),
-    parseInt(startDate.slice(4, 6)) - 1,
-    parseInt(startDate.slice(6, 8)) + 1
-  );
-  const endDate   = `${endDateObj.getFullYear()}${String(endDateObj.getMonth() + 1).padStart(2, '0')}${String(endDateObj.getDate()).padStart(2, '0')}`;
-  const now       = toICSTimestamp(new Date());
-  const uid       = `ees-placement-${invoice.id}-${Date.now()}@eggersesearch.com`;
-  const candidate = invoice.candidateFullName || 'Candidate';
-  const bank      = invoice.institutionName   || 'Bank';
-  const amountStr = invoiceAmount > 0 ? `$${Math.round(invoiceAmount).toLocaleString()}` : '';
-  const summary   = `EES Placement: ${candidate} @ ${bank}`;
-  const descLines = [
-    `Candidate: ${candidate}`,
-    `New Position: ${invoice.newPosition || ''}`,
-    `Institution: ${bank}`,
-    invoice.bankLocationMarket ? `Location: ${invoice.bankLocationMarket}` : '',
-    amountStr ? `Invoice Amount: ${amountStr}` : '',
-    `Approved by: ${invoice.approvedBy || 'Adrian'}`,
-  ].filter(Boolean);
-  const description = descLines.join('\\n').replace(/,/g, '\\,');
-  const summaryEsc  = summary.replace(/,/g, '\\,').replace(/;/g, '\\;');
-  const icsLines = [
-    'BEGIN:VCALENDAR', 'VERSION:2.0',
-    'PRODID:-//Eggers Executive Search//Invoice Portal//EN',
-    'CALSCALE:GREGORIAN', 'METHOD:REQUEST', 'BEGIN:VEVENT',
-    `UID:${uid}`, `DTSTAMP:${now}`,
-    `DTSTART;VALUE=DATE:${startDate}`, `DTEND;VALUE=DATE:${endDate}`,
-    `SUMMARY:${summaryEsc}`, `DESCRIPTION:${description}`,
-    'STATUS:CONFIRMED', 'TRANSP:TRANSPARENT',
-    'BEGIN:VALARM', 'TRIGGER:-P1D', 'ACTION:DISPLAY',
-    `DESCRIPTION:Tomorrow: ${summaryEsc}`,
-    'END:VALARM', 'END:VEVENT', 'END:VCALENDAR',
-  ];
-  const blob = new Blob([icsLines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
-  const url  = URL.createObjectURL(blob);
-  const a    = document.createElement('a');
-  a.href = url;
-  a.download = `EES_${candidate.replace(/\s+/g, '_')}_${startDate}.ics`;
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 }
 
 const COMMISSION_OPTIONS = [10, 20, 25, 30, 33, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 100];
@@ -577,12 +548,15 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       const appUrl      = process.env.NEXT_PUBLIC_APP_URL || '';
       const reviewUrl   = appUrl ? `${appUrl.replace(/\/$/, '')}/invoices` : '';
       const notificationHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;"><p>Hi Adrian,</p><p><strong>${userName}</strong> has submitted a new placement invoice for your review.</p><table cellpadding="3"><tr><td style="color:#666;padding-right:14px;">Candidate:</td><td><strong>${candidate}</strong></td></tr><tr><td style="color:#666;">Position:</td><td>${position}</td></tr><tr><td style="color:#666;">Institution:</td><td>${institution}</td></tr></table>${reviewUrl ? `<p><a href="${reviewUrl}" style="display:inline-block;padding:9px 18px;background:#1F4F8A;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">Open Review Portal →</a></p>` : ''}</div>`;
-      await emailjs.send(
-        process.env.NEXT_PUBLIC_EMAILJS_SERVICE_ID!,
-        process.env.NEXT_PUBLIC_EMAILJS_TEMPLATE_ID!,
-        { to_email: 'adrianr@eggersesearch.com', cc_emails: '', subject: `New invoice awaiting review — ${candidate}`, content: notificationHtml, reply_to: 'samayb@eggersesearch.com' },
-        { publicKey: process.env.NEXT_PUBLIC_EMAILJS_PUBLIC_KEY! }
-      );
+      const notifyRes = await fetch('/api/email/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: 'adrianr@eggersesearch.com', cc: [],
+          subject: `New invoice awaiting review — ${candidate}`,
+          html: notificationHtml, replyTo: 'samayb@eggersesearch.com',
+        }),
+      });
+      if (!notifyRes.ok) throw new Error('Notification send failed');
       showToast('Invoice submitted. Adrian has been notified.', 'success');
     } catch { showToast('Submitted (notification may not have sent)', 'error'); }
     finally { setSubmitting(false); }
@@ -605,19 +579,30 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       const allCc = extraCc.trim() ? [...email.ccEmails, extraCc.trim()] : email.ccEmails;
       const htmlContent   = (activeInvoice as any).overrideHtml || editableHtml;
       const replyTo       = activeInvoice.recruiters[0]?.email || email.toEmail;
-      const allRecipients = [email.toEmail, ...allCc].filter(Boolean).filter((a, i, arr) => arr.indexOf(a) === i);
 
-      await emailjs.send(
-        process.env.NEXT_PUBLIC_EMAILJS_SERVICE_ID!,
-        process.env.NEXT_PUBLIC_EMAILJS_TEMPLATE_ID!,
-        { to_email: allRecipients.join(', '), cc_emails: '', subject: email.subject, content: htmlContent, reply_to: replyTo },
-        { publicKey: process.env.NEXT_PUBLIC_EMAILJS_PUBLIC_KEY! }
-      );
+      const sendRes = await fetch('/api/email/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: email.toEmail, cc: allCc,
+          subject: email.subject, html: htmlContent, replyTo,
+        }),
+      });
+      if (!sendRes.ok) {
+        const d = await sendRes.json().catch(() => ({} as any));
+        throw new Error(d.error || 'Invoice email send failed');
+      }
 
       const calAmount =
         invoiceForSend.contractType === 'contingent' ? invoiceForSend.contingent.invoiceAmount
         : invoiceForSend.contractType === 'retained'  ? invoiceForSend.retained.invoiceAmount : 0;
-      generateAndDownloadICS(invoiceForSend, calAmount);
+      // Outlook calendar invite for the candidate's start date — non-fatal
+      // if it fails (the invoice email already went out).
+      try {
+        await sendOutlookCalendarInvite(invoiceForSend, calAmount);
+      } catch (calErr: any) {
+        console.warn('[calendar-invite] failed:', calErr?.message || calErr);
+        showToast('Invoice sent, but calendar invite failed', 'error');
+      }
 
       // Tracker — commissions correctly in dep array
       fetch('/api/tracker/append', {
@@ -789,7 +774,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             </div>
             <div className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md bg-[var(--blue-lt)] border border-[var(--border)]">
               <span className="text-[14px] mt-[1px]">📅</span>
-              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite (.ics)</strong> will download automatically.</div>
+              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to Jason&apos;s Outlook for the candidate&apos;s start date.</div>
             </div>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setModalOpen(false)}
