@@ -53,6 +53,45 @@ export function saveInvoices(invoices: PlacementInvoice[]): void {
   }
 }
 
+// ── Deleted OneDrive entries ─────────────────────────────────────────
+// OneDrive files can't really be "deleted" from here (we never touch the
+// actual SharePoint file) — deleting just hides the row and records it in
+// the sidebar's Deleted section. That hidden list is persisted here.
+
+const DELETED_ONEDRIVE_KEY = 'ees:deleted-onedrive:v1';
+
+export interface DeletedOneDriveEntry {
+  id:        string;  // OneDrive file id
+  name:      string;  // file name at time of deletion
+  deletedAt: string;  // ISO timestamp
+}
+
+export function loadDeletedOneDrive(): DeletedOneDriveEntry[] {
+  if (!hasWindow()) return [];
+  try {
+    const raw = window.localStorage.getItem(DELETED_ONEDRIVE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is DeletedOneDriveEntry =>
+        x && typeof x === 'object' && typeof x.id === 'string' && typeof x.name === 'string'
+    );
+  } catch (err) {
+    console.warn('[storage] Could not parse deleted OneDrive entries:', err);
+    return [];
+  }
+}
+
+export function saveDeletedOneDrive(entries: DeletedOneDriveEntry[]): void {
+  if (!hasWindow()) return;
+  try {
+    window.localStorage.setItem(DELETED_ONEDRIVE_KEY, JSON.stringify(entries));
+  } catch (err) {
+    console.warn('[storage] Could not persist deleted OneDrive entries:', err);
+  }
+}
+
 /**
  * Clear all persisted invoices.
  */

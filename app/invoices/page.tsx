@@ -17,7 +17,7 @@ import {
   formatDate,
 } from '@/lib/emailBuilder';
 import { generateId } from '@/lib/utils';
-import { loadInvoices, saveInvoices } from '@/lib/storage';
+import { loadInvoices, saveInvoices, loadDeletedOneDrive, saveDeletedOneDrive, DeletedOneDriveEntry } from '@/lib/storage';
 import { LogEntry, buildLogEntry, indexByFileId } from '@/lib/log';
 import { useAuth, AuthLoadingScreen } from '@/hooks/useAuth';
 import Toast from '@/components/ui/Toast';
@@ -37,6 +37,21 @@ interface LoxoDraft {
   officialStartDate: string;
   invoiceAmount:     number;
   invoiceData:       Partial<PlacementInvoice>;
+  // Soft-delete: item is hidden from the main lists and shown in the
+  // sidebar's collapsed "Deleted" section instead.
+  deleted?:       boolean;
+  deletedAt?:     string;
+  deletedReason?: 'user' | 'loxo_removed';
+}
+
+// What the delete-confirmation modal is acting on
+interface DeleteTarget {
+  kind:     'upload' | 'onedrive' | 'loxo';
+  id:       string;   // invoice id / OneDrive file id / Loxo draft id
+  label:    string;
+  subtitle: string;
+  status:   string;   // draft | pending | submitted | approved
+  fileName?: string;  // for onedrive entries
 }
 
 // A placement fetched live from Loxo's list endpoint (historical)
@@ -205,6 +220,12 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const logByFileId = useMemo(() => indexByFileId(logEntries), [logEntries]);
 
+  // Deleted items (soft-delete)
+  const [deletedOneDrive, setDeletedOneDrive] = useState<DeletedOneDriveEntry[]>([]);
+  const [deleteTarget, setDeleteTarget]       = useState<DeleteTarget | null>(null);
+  // Run the "was this placement removed in Loxo?" check once per page load
+  const verifiedLoxoRemovals = useRef(false);
+
   const [sending, setSending]       = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [modalOpen, setModalOpen]   = useState(false);
@@ -225,12 +246,17 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     const persisted = loadInvoices();
     if (persisted.length > 0) {
       setInvoices(persisted);
-      setActiveId(persisted[0].id);
-      setActiveInvoice(persisted[0]);
+      const firstVisible = persisted.find((i) => !(i as any).deleted);
+      if (firstVisible) {
+        setActiveId(firstVisible.id);
+        setActiveInvoice(firstVisible);
+      }
     }
+    setDeletedOneDrive(loadDeletedOneDrive());
     setHydrated(true);
   }, []);
   useEffect(() => { if (hydrated) saveInvoices(invoices); }, [invoices, hydrated]);
+  useEffect(() => { if (hydrated) saveDeletedOneDrive(deletedOneDrive); }, [deletedOneDrive, hydrated]);
 
   // ── Sync commissions when active invoice changes ──────────────────
   useEffect(() => {
@@ -333,6 +359,55 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     loadLog();
   }, [loadOneDriveFiles, loadLoxoDrafts, loadLoxoPlacements, loadLog]);
 
+  // ── Detect placements removed in Loxo ─────────────────────────────
+  // A draft can outlive its Loxo placement (e.g. the placement was created
+  // by accident and then deleted in Loxo). Without this check the system
+  // would keep treating the candidate as placed. Any non-deleted draft
+  // whose placement isn't in the live list is verified individually
+  // against Loxo (so the 30-day window / pagination can't cause false
+  // positives) — confirmed-removed ones are moved to the Deleted section.
+  useEffect(() => {
+    if (verifiedLoxoRemovals.current) return;
+    if (loxoDraftsLoading || loxoPlacementsLoading) return;
+    if (loxoDrafts.length === 0) return;
+    // If the live list failed to load entirely, don't guess.
+    if (loxoPlacements.length === 0 && loxoPlacementsError) return;
+
+    const liveIds    = new Set(loxoPlacements.map((p) => p.id));
+    const candidates = loxoDrafts.filter((d) => !d.deleted && !liveIds.has(d.placementId));
+    verifiedLoxoRemovals.current = true;
+    if (candidates.length === 0) return;
+
+    (async () => {
+      try {
+        const ids = candidates.map((c) => c.placementId).join(',');
+        const res = await fetch(`/api/loxo/verify?ids=${encodeURIComponent(ids)}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const removed: number[] = Array.isArray(data.removed) ? data.removed : [];
+        if (removed.length === 0) return;
+
+        const removedSet = new Set(removed);
+        const now = new Date().toISOString();
+        // Persist the soft-delete to the OneDrive drafts store
+        for (const d of loxoDrafts) {
+          if (!d.deleted && removedSet.has(d.placementId)) {
+            fetch('/api/loxo/drafts', {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: d.id, updates: { deleted: true, deletedAt: now, deletedReason: 'loxo_removed' } }),
+            }).catch(console.warn);
+          }
+        }
+        setLoxoDrafts((prev) => prev.map((d) =>
+          !d.deleted && removedSet.has(d.placementId)
+            ? { ...d, deleted: true, deletedAt: now, deletedReason: 'loxo_removed' as const }
+            : d
+        ));
+        showToast(`${removed.length} placement${removed.length === 1 ? '' : 's'} removed in Loxo — moved to Deleted`, 'success');
+      } catch { /* verification is best-effort */ }
+    })();
+  }, [loxoDrafts, loxoPlacements, loxoDraftsLoading, loxoPlacementsLoading, loxoPlacementsError, showToast]);
+
   const appendLogEntry = useCallback(async (entry: LogEntry) => {
     setLogEntries((prev) => [...prev, entry]);
     try {
@@ -400,9 +475,20 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   // Click a historical Loxo placement → fetch full detail on demand
   const handleLoxoPlacementSelect = useCallback(async (placement: LoxoPlacementSummary) => {
     // If we already have a draft for this placement, just load that
+    // (restoring it first if it was soft-deleted)
     const existingDraft = draftsByPlacementId.get(placement.id);
     if (existingDraft) {
-      handleLoxoDraftSelect(existingDraft);
+      if (existingDraft.deleted) {
+        const restored: LoxoDraft = { ...existingDraft, deleted: false, deletedAt: undefined, deletedReason: undefined };
+        fetch('/api/loxo/drafts', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: existingDraft.id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
+        }).catch(console.warn);
+        setLoxoDrafts((prev) => prev.map((d) => (d.id === existingDraft.id ? restored : d)));
+        handleLoxoDraftSelect(restored);
+      } else {
+        handleLoxoDraftSelect(existingDraft);
+      }
       return;
     }
 
@@ -496,18 +582,90 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     reader.readAsBinaryString(file);
   }, [showToast]);
 
-  const handleDelete = useCallback((id: string) => {
-    if (!window.confirm('Delete this file?')) return;
-    setInvoices((prev) => {
-      const next = prev.filter((inv) => inv.id !== id);
-      if (id === activeId) {
-        if (next.length > 0) { setActiveId(next[0].id); setActiveInvoice(next[0]); }
-        else { setActiveId(''); setActiveInvoice(null); }
-      }
-      return next;
+  // ── Delete (soft) + restore ───────────────────────────────────────
+  // Nothing is hard-deleted: items move to the collapsed "Deleted"
+  // section in the sidebar and can be restored from there. Actual files
+  // in OneDrive and placements in Loxo are never touched.
+
+  const requestDeleteUpload = useCallback((inv: PlacementInvoice) => {
+    setDeleteTarget({
+      kind: 'upload', id: inv.id,
+      label: inv.candidateFullName || inv.fileName || 'Unknown',
+      subtitle: inv.institutionName || inv.fileName || '',
+      status: (inv.status as string) || 'draft',
     });
-    showToast('File deleted', 'success');
-  }, [activeId, showToast]);
+  }, []);
+
+  const requestDeleteOneDrive = useCallback((file: OneDriveFile) => {
+    const prior = logByFileId.get(file.id);
+    setDeleteTarget({
+      kind: 'onedrive', id: file.id,
+      label: file.name.replace(/\.xlsx?$/i, ''),
+      subtitle: 'OneDrive',
+      status: prior ? 'approved' : 'pending',
+      fileName: file.name,
+    });
+  }, [logByFileId]);
+
+  const requestDeleteLoxo = useCallback((draft: LoxoDraft) => {
+    setDeleteTarget({
+      kind: 'loxo', id: draft.id,
+      label: draft.candidateFullName || `Placement #${draft.placementId}`,
+      subtitle: draft.institutionName || '',
+      status: draft.status,
+    });
+  }, []);
+
+  const confirmDelete = useCallback(() => {
+    if (!deleteTarget) return;
+    const now = new Date().toISOString();
+    const t = deleteTarget;
+    setDeleteTarget(null);
+
+    if (t.kind === 'upload') {
+      setInvoices((prev) => prev.map((inv) =>
+        inv.id === t.id ? ({ ...inv, deleted: true, deletedAt: now } as any) : inv
+      ));
+      if (t.id === activeId) { setActiveId(''); setActiveInvoice(null); }
+    } else if (t.kind === 'onedrive') {
+      setDeletedOneDrive((prev) => [
+        { id: t.id, name: t.fileName || t.label, deletedAt: now },
+        ...prev.filter((e) => e.id !== t.id),
+      ]);
+      if (t.id === activeOneDriveId) { setActiveOneDriveId(null); setActiveInvoice(null); }
+    } else if (t.kind === 'loxo') {
+      fetch('/api/loxo/drafts', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: t.id, updates: { deleted: true, deletedAt: now, deletedReason: 'user' } }),
+      }).catch(console.warn);
+      setLoxoDrafts((prev) => prev.map((d) =>
+        d.id === t.id ? { ...d, deleted: true, deletedAt: now, deletedReason: 'user' as const } : d
+      ));
+      if (t.id === activeLoxoId || `loxo_${activeLoxoPlacementId}` === t.id) {
+        setActiveLoxoId(null); setActiveLoxoPlacementId(null); setActiveInvoice(null);
+      }
+    }
+    showToast('Moved to Deleted', 'success');
+  }, [deleteTarget, activeId, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, showToast]);
+
+  const handleRestore = useCallback((kind: 'upload' | 'onedrive' | 'loxo', id: string) => {
+    if (kind === 'upload') {
+      setInvoices((prev) => prev.map((inv) =>
+        inv.id === id ? ({ ...inv, deleted: false, deletedAt: undefined } as any) : inv
+      ));
+    } else if (kind === 'onedrive') {
+      setDeletedOneDrive((prev) => prev.filter((e) => e.id !== id));
+    } else {
+      fetch('/api/loxo/drafts', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
+      }).catch(console.warn);
+      setLoxoDrafts((prev) => prev.map((d) =>
+        d.id === id ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined } : d
+      ));
+    }
+    showToast('Restored', 'success');
+  }, [showToast]);
 
   // ── Submit ────────────────────────────────────────────────────────
   const handleSubmitForApproval = useCallback(() => {
@@ -684,9 +842,15 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           onLoxoPlacementsRefresh={() => loadLoxoPlacements(null)}
           // Local uploads
           invoices={invoices} activeLocalId={activeId}
-          onLocalSelect={handleLocalSelect} onDelete={handleDelete}
+          onLocalSelect={handleLocalSelect}
           onUpload={handleFileUpload} fileInputRef={fileInputRef}
           isSubmitter={isSubmitter}
+          // Deleted section
+          deletedOneDrive={deletedOneDrive}
+          onDeleteUpload={requestDeleteUpload}
+          onDeleteOneDrive={requestDeleteOneDrive}
+          onDeleteLoxo={requestDeleteLoxo}
+          onRestore={handleRestore}
         />
 
         <main className="overflow-y-auto bg-white">
@@ -705,7 +869,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             <EmptyState
               onPickFile={() => fileInputRef.current?.click()}
               isSubmitter={isSubmitter}
-              pendingLoxoCount={loxoDrafts.filter((d) => d.status === 'pending').length}
+              pendingLoxoCount={loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted).length}
               loxoPlacementsCount={loxoPlacements.length}
             />
           ) : (
@@ -786,6 +950,35 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         </Modal>
       )}
 
+      {deleteTarget && (
+        <Modal onClose={() => setDeleteTarget(null)}>
+          <div className="p-5 max-w-md">
+            <h3 className="text-[16px] font-semibold mb-2">Delete this invoice?</h3>
+            <p className="text-[13px] text-[var(--gray-dk)] mb-3 leading-relaxed">
+              <strong>{deleteTarget.label}</strong>{deleteTarget.subtitle ? <> · {deleteTarget.subtitle}</> : null}
+            </p>
+            {(deleteTarget.status === 'pending' || deleteTarget.status === 'submitted' || deleteTarget.status === 'draft') ? (
+              <div className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md bg-[#FFF3E0] border border-[#FFE082]">
+                <span className="text-[14px] mt-[1px]">⚠️</span>
+                <div className="text-[11px] text-[#E65100] leading-relaxed">
+                  This invoice is still <strong>{deleteTarget.status}</strong> and has <strong>not been sent</strong>. Deleting it moves it to the Deleted section in the sidebar — you can restore it from there if this was an accident.
+                </div>
+              </div>
+            ) : (
+              <p className="text-[12px] text-[var(--gray-dk)] mb-4 leading-relaxed">
+                It will be moved to the Deleted section in the sidebar, where it can be restored.
+              </p>
+            )}
+            <div className="flex gap-2 justify-end">
+              <button onClick={() => setDeleteTarget(null)}
+                className="px-4 py-[6px] text-[13px] rounded-md border border-[var(--border)] bg-white hover:bg-[var(--bg)]">Cancel</button>
+              <button onClick={confirmDelete}
+                className="px-4 py-[6px] text-[13px] rounded-md bg-[var(--red)] text-white hover:opacity-90">Delete</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {toast && <Toast message={toast.message} type={toast.type} />}
     </div>
   );
@@ -805,19 +998,72 @@ interface SidebarPanelProps {
   loxoPage: string | null; loxoTotal: number;
   onLoxoLoadMore: () => void; onLoxoPlacementsRefresh: () => void;
   invoices: PlacementInvoice[]; activeLocalId: string;
-  onLocalSelect: (id: string) => void; onDelete: (id: string) => void;
+  onLocalSelect: (id: string) => void;
   onUpload: (file: File) => void; fileInputRef: React.RefObject<HTMLInputElement>;
   isSubmitter: boolean;
+  // Deleted section
+  deletedOneDrive: DeletedOneDriveEntry[];
+  onDeleteUpload: (inv: PlacementInvoice) => void;
+  onDeleteOneDrive: (f: OneDriveFile) => void;
+  onDeleteLoxo: (d: LoxoDraft) => void;
+  onRestore: (kind: 'upload' | 'onedrive' | 'loxo', id: string) => void;
 }
 
 function SidebarPanel(p: SidebarPanelProps) {
-  const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending').length;
-  // Only show placements where the invoice hasn't been sent yet
+  const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted).length;
+  // Only show placements where the invoice hasn't been sent yet and the
+  // draft wasn't deleted (deleted ones live in the Deleted section below)
   const unsentPlacements = p.loxoPlacements.filter((placement) => {
     const draft = p.draftsByPlacementId.get(placement.id);
+    if (draft?.deleted) return false;
     return draft?.status !== 'approved';
   });
   const hasMore = p.loxoPage !== null;
+
+  // ── Deleted section data (collapsed by default) ─────────────────
+  const [deletedOpen, setDeletedOpen] = useState(false);
+  const deletedOneDriveIds = useMemo(
+    () => new Set(p.deletedOneDrive.map((e) => e.id)),
+    [p.deletedOneDrive]
+  );
+  const visibleOneDriveFiles = p.oneDriveFiles.filter((f) => !deletedOneDriveIds.has(f.id));
+  const visibleInvoices      = p.invoices.filter((inv) => !(inv as any).deleted);
+
+  interface DeletedItem {
+    key: string; kind: 'upload' | 'onedrive' | 'loxo'; id: string;
+    title: string; subtitle: string; status?: string; deletedAt: string; reason?: string;
+  }
+  const deletedItems: DeletedItem[] = useMemo(() => {
+    const items: DeletedItem[] = [];
+    for (const d of p.loxoDrafts) {
+      if (!d.deleted) continue;
+      items.push({
+        key: `loxo-${d.id}`, kind: 'loxo', id: d.id,
+        title: d.candidateFullName || `Placement #${d.placementId}`,
+        subtitle: d.institutionName || 'Loxo',
+        status: d.status, deletedAt: d.deletedAt || '',
+        reason: d.deletedReason === 'loxo_removed' ? 'Removed in Loxo' : undefined,
+      });
+    }
+    for (const inv of p.invoices) {
+      if (!(inv as any).deleted) continue;
+      items.push({
+        key: `upload-${inv.id}`, kind: 'upload', id: inv.id,
+        title: inv.candidateFullName || inv.fileName || 'Unknown',
+        subtitle: inv.institutionName || inv.fileName || 'Manual upload',
+        status: (inv.status as string) || 'draft', deletedAt: (inv as any).deletedAt || '',
+      });
+    }
+    for (const e of p.deletedOneDrive) {
+      items.push({
+        key: `od-${e.id}`, kind: 'onedrive', id: e.id,
+        title: e.name.replace(/\.xlsx?$/i, ''),
+        subtitle: 'OneDrive', deletedAt: e.deletedAt,
+      });
+    }
+    items.sort((a, b) => new Date(b.deletedAt || 0).getTime() - new Date(a.deletedAt || 0).getTime());
+    return items;
+  }, [p.loxoDrafts, p.invoices, p.deletedOneDrive]);
 
   return (
     <div className="border-r border-[var(--border)] bg-white overflow-y-auto flex flex-col h-full text-left">
@@ -853,46 +1099,53 @@ function SidebarPanel(p: SidebarPanelProps) {
         const status    = draft?.status ?? 'new';
 
         return (
-          <button key={placement.id} onClick={() => p.onLoxoPlacementSelect(placement)}
-            disabled={p.loadingLoxoDetail}
-            className={`w-full flex items-start gap-[9px] px-[14px] py-[9px] border-l-[3px] text-left transition-all flex-shrink-0 disabled:opacity-60
+          <div key={placement.id}
+            className={`group flex items-start gap-[9px] pl-[14px] pr-[8px] py-[9px] border-l-[3px] text-left transition-all flex-shrink-0
               ${isActive ? 'bg-[var(--blue-lt)] border-[var(--blue)]' : 'border-transparent hover:bg-[var(--bg)]'}`}>
-            {/* Status indicator */}
-            <div className={`flex-shrink-0 mt-[3px] w-[14px] h-[14px] rounded-full flex items-center justify-center text-[8px]
-              ${isLoading            ? 'bg-[var(--border)] animate-pulse'
-              : status === 'approved' ? 'bg-[var(--green-lt)]'
-              : status === 'submitted'? 'bg-[#FFF3E0]'
-              : status === 'pending'  ? 'bg-[#FFF8E1]'
-              : 'bg-[var(--bg)] border border-[var(--border)]'}`}>
-              {!isLoading && (status === 'approved' ? '✓' : status === 'submitted' ? '→' : status === 'pending' ? '●' : '')}
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="text-[11px] font-semibold text-[var(--text)] truncate">
-                {placement.candidateName || `Placement #${placement.id}`}
+            <button type="button" onClick={() => p.onLoxoPlacementSelect(placement)}
+              disabled={p.loadingLoxoDetail}
+              className="flex items-start gap-[9px] flex-1 min-w-0 text-left disabled:opacity-60">
+              {/* Status indicator */}
+              <div className={`flex-shrink-0 mt-[3px] w-[14px] h-[14px] rounded-full flex items-center justify-center text-[8px]
+                ${isLoading            ? 'bg-[var(--border)] animate-pulse'
+                : status === 'approved' ? 'bg-[var(--green-lt)]'
+                : status === 'submitted'? 'bg-[#FFF3E0]'
+                : status === 'pending'  ? 'bg-[#FFF8E1]'
+                : 'bg-[var(--bg)] border border-[var(--border)]'}`}>
+                {!isLoading && (status === 'approved' ? '✓' : status === 'submitted' ? '→' : status === 'pending' ? '●' : '')}
               </div>
-              <div className="text-[10px] text-[var(--gray-dk)] truncate">
-                {placement.institutionName || placement.jobTitle || '—'}
+              <div className="flex-1 min-w-0">
+                <div className="text-[11px] font-semibold text-[var(--text)] truncate">
+                  {placement.candidateName || `Placement #${placement.id}`}
+                </div>
+                <div className="text-[10px] text-[var(--gray-dk)] truncate">
+                  {placement.institutionName || placement.jobTitle || '—'}
+                </div>
+                <div className="flex items-center gap-2 mt-[2px]">
+                  {placement.startDate && (
+                    <span className="text-[9px] text-[var(--gray)]">
+                      Start: {new Date(placement.startDate).toLocaleDateString()}
+                    </span>
+                  )}
+                  {placement.salary > 0 && (
+                    <span className="text-[9px] text-[var(--gray)]">
+                      ${Math.round(placement.salary / 1000)}k
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-2 mt-[2px]">
-                {placement.startDate && (
-                  <span className="text-[9px] text-[var(--gray)]">
-                    Start: {new Date(placement.startDate).toLocaleDateString()}
-                  </span>
-                )}
-                {placement.salary > 0 && (
-                  <span className="text-[9px] text-[var(--gray)]">
-                    ${Math.round(placement.salary / 1000)}k
-                  </span>
-                )}
-              </div>
-            </div>
+            </button>
             {draft && <StatusBadge status={draft.status} />}
             {!draft && (
               <span className="text-[9px] text-[var(--gray)] flex-shrink-0 mt-[2px]">
                 {isLoading ? 'loading…' : 'click to fill'}
               </span>
             )}
-          </button>
+            {draft && !draft.deleted && (
+              <button type="button" onClick={() => p.onDeleteLoxo(draft)} title="Delete"
+                className="opacity-0 group-hover:opacity-100 text-[var(--gray)] hover:text-[var(--red)] px-1 flex-shrink-0">✕</button>
+            )}
+          </div>
         );
       })}
 
@@ -910,28 +1163,30 @@ function SidebarPanel(p: SidebarPanelProps) {
       </div>
       {p.oneDriveLoading && <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading…</p>}
       {p.oneDriveError  && <p className="px-[14px] pb-2 text-[11px] text-[var(--red)]">{p.oneDriveError}</p>}
-      {!p.oneDriveLoading && p.oneDriveFiles.length === 0 && !p.oneDriveError && (
+      {!p.oneDriveLoading && visibleOneDriveFiles.length === 0 && !p.oneDriveError && (
         <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No files in folder.</p>
       )}
-      {p.oneDriveFiles.map((file) => {
+      {visibleOneDriveFiles.map((file) => {
         const active = file.id === p.activeOneDriveId;
         const prior  = p.logByFileId.get(file.id);
         return (
-          <button key={file.id} onClick={() => p.onOneDriveSelect(file)}
-            className={`w-full flex items-center gap-[9px] px-[14px] py-[9px] border-l-[3px] text-left transition-all flex-shrink-0
+          <div key={file.id}
+            className={`group flex items-center gap-[9px] pl-[14px] pr-[8px] py-[9px] border-l-[3px] transition-all flex-shrink-0
               ${active ? 'bg-[var(--blue-lt)] border-[var(--blue)]' : 'border-transparent hover:bg-[var(--bg)]'}`}>
-            <div className="flex-1 min-w-0">
+            <button type="button" onClick={() => p.onOneDriveSelect(file)} className="flex-1 min-w-0 text-left">
               <div className="text-[11px] font-semibold text-[var(--text)] truncate">{file.name.replace(/\.xlsx?$/i, '')}</div>
               <div className="text-[10px] text-[var(--gray-dk)] truncate">
                 {prior ? `Sent ${new Date(prior.approvedAt).toLocaleDateString()}` : 'OneDrive'}
               </div>
-            </div>
+            </button>
             {prior && (
               <span className="flex items-center justify-center flex-shrink-0 w-[18px] h-[18px] rounded-full" style={{ background: 'var(--green-lt)' }}>
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--green)" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
               </span>
             )}
-          </button>
+            <button type="button" onClick={() => p.onDeleteOneDrive(file)} title="Delete"
+              className="opacity-0 group-hover:opacity-100 text-[var(--gray)] hover:text-[var(--red)] px-1 flex-shrink-0">✕</button>
+          </div>
         );
       })}
 
@@ -946,11 +1201,11 @@ function SidebarPanel(p: SidebarPanelProps) {
           onChange={(e) => { const f = e.target.files?.[0]; if (f) p.onUpload(f); e.target.value = ''; }}
           className="hidden" />
       </div>
-      <div className="pb-4">
-        {p.invoices.length === 0 ? (
+      <div className="pb-2">
+        {visibleInvoices.length === 0 ? (
           <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No invoices yet.</p>
         ) : (
-          p.invoices.map((inv) => {
+          visibleInvoices.map((inv) => {
             const active = inv.id === p.activeLocalId;
             return (
               <div key={inv.id}
@@ -961,11 +1216,47 @@ function SidebarPanel(p: SidebarPanelProps) {
                   <div className="text-[10px] text-[var(--gray-dk)] truncate">{inv.institutionName || inv.fileName}</div>
                 </button>
                 <StatusBadge status={(inv.status as string) || 'draft'} />
-                <button type="button" onClick={() => p.onDelete(inv.id)} title="Delete"
+                <button type="button" onClick={() => p.onDeleteUpload(inv)} title="Delete"
                   className="opacity-0 group-hover:opacity-100 text-[var(--gray)] hover:text-[var(--red)] px-1">✕</button>
               </div>
             );
           })
+        )}
+      </div>
+
+      {/* ── Deleted (collapsed dropdown) ──────────────────────────── */}
+      <div className="border-t border-[var(--border)] mt-auto pb-4 flex-shrink-0">
+        <button type="button" onClick={() => setDeletedOpen((v) => !v)}
+          className="w-full px-[14px] pt-3 pb-2 flex items-center justify-between text-left hover:bg-[var(--bg)]">
+          <div className="flex items-center gap-1">
+            <span className={`text-[9px] text-[var(--gray)] transition-transform ${deletedOpen ? 'rotate-90' : ''}`}>▶</span>
+            <span className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">Deleted</span>
+          </div>
+          {deletedItems.length > 0 && (
+            <span className="text-[10px] text-[var(--gray)]">{deletedItems.length}</span>
+          )}
+        </button>
+        {deletedOpen && (
+          deletedItems.length === 0 ? (
+            <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Nothing deleted.</p>
+          ) : (
+            deletedItems.map((item) => (
+              <div key={item.key}
+                className="group flex items-center gap-[6px] pl-[14px] pr-[8px] py-[9px] border-l-[3px] border-transparent hover:bg-[var(--bg)] transition-all">
+                <div className="flex-1 min-w-0 opacity-70">
+                  <div className="text-[11px] font-semibold text-[var(--text)] truncate">{item.title}</div>
+                  <div className="text-[10px] text-[var(--gray-dk)] truncate">
+                    {item.subtitle}
+                    {item.reason ? <span className="text-[var(--red)]"> · {item.reason}</span> : null}
+                    {item.deletedAt ? <span> · {new Date(item.deletedAt).toLocaleDateString()}</span> : null}
+                  </div>
+                </div>
+                {item.status && <StatusBadge status={item.status} />}
+                <button type="button" onClick={() => p.onRestore(item.kind, item.id)} title="Restore"
+                  className="text-[10px] text-[var(--blue)] hover:underline px-1 flex-shrink-0">Restore</button>
+              </div>
+            ))
+          )
         )}
       </div>
     </div>
