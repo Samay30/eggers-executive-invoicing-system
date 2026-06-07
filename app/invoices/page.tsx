@@ -228,7 +228,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
 
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const logByFileId = useMemo(() => indexByFileId(logEntries), [logEntries]);
-
+  
   // Deleted items (soft-delete)
   const [deletedOneDrive, setDeletedOneDrive] = useState<DeletedOneDriveEntry[]>([]);
   const [deleteTarget, setDeleteTarget]       = useState<DeleteTarget | null>(null);
@@ -333,7 +333,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const loadLoxoPlacements = useCallback(async (scrollId: string | null = null) => {
     setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
     try {
-      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&days=30` : '?days=30';
+      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&days=30&minAgeDays=0` : '?days=30&minAgeDays=0';
       const res = await fetch(`/api/loxo/placements${qs}`, { cache: 'no-store' });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
