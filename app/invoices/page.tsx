@@ -209,6 +209,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [loxoScrollId, setLoxoScrollId]             = useState<string | null>(null);
   const [loxoTotal, setLoxoTotal]                   = useState(0);
   const [activeLoxoPlacementId, setActiveLoxoPlacementId] = useState<number | null>(null);
+  const [loxoHiddenCount, setLoxoHiddenCount] = useState(0);
   const [loadingLoxoDetail, setLoadingLoxoDetail]   = useState(false);
   // Track which placement IDs already have a saved draft (to show status)
   const draftsByPlacementId = useMemo(() => {
@@ -336,6 +337,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           scrollId === null ? data.placements : [...prev, ...data.placements]
         );
         setLoxoTotal(data.total ?? data.placements.length);
+        if (scrollId === null) setLoxoHiddenCount(data.hiddenCount ?? 0);
+        else if (data.hiddenCount) setLoxoHiddenCount((prev) => prev + data.hiddenCount);
         setLoxoScrollId(data.scrollId ?? null);
       }
     } catch (err) {
@@ -844,6 +847,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           onLoxoPlacementSelect={handleLoxoPlacementSelect}
           draftsByPlacementId={draftsByPlacementId}
           loxoPage={loxoScrollId} loxoTotal={loxoTotal}
+          loxoHiddenCount={loxoHiddenCount}
           onLoxoLoadMore={() => loadLoxoPlacements(loxoScrollId)}
           onLoxoPlacementsRefresh={() => loadLoxoPlacements(null)}
           // Local uploads
@@ -1002,6 +1006,7 @@ interface SidebarPanelProps {
   onLoxoPlacementSelect: (p: LoxoPlacementSummary) => void;
   draftsByPlacementId: Map<number, LoxoDraft>;
   loxoPage: string | null; loxoTotal: number;
+  loxoHiddenCount: number;
   onLoxoLoadMore: () => void; onLoxoPlacementsRefresh: () => void;
   invoices: PlacementInvoice[]; activeLocalId: string;
   onLocalSelect: (id: string) => void;
@@ -1097,7 +1102,11 @@ function SidebarPanel(p: SidebarPanelProps) {
         <p className="px-[14px] pb-2 text-[11px] text-[var(--red)] leading-relaxed">{p.loxoPlacementsError}</p>
       )}
       {!p.loxoPlacementsLoading && !p.loxoPlacementsError && unsentPlacements.length === 0 && (
-        <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements found in Loxo.</p>
+        <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">
+          {p.loxoHiddenCount > 0
+            ? `No active placements — ${p.loxoHiddenCount} hidden (candidate not currently hired in Loxo).`
+            : 'No placements found in Loxo.'}
+        </p>
       )}
 
       {unsentPlacements.map((placement) => {

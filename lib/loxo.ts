@@ -102,6 +102,22 @@ export async function getJobCandidate(jobId: number, personId: number): Promise<
   return loxoGet<Record<string, unknown>>(`jobs/${jobId}/candidates/${personId}`);
 }
 
+// Look up a person's candidacies on a job via the candidates INDEX
+// endpoint with its person_id filter. This is the reliable lookup —
+// the show endpoint's {id} is the candidacy id (not the person id),
+// so fetching it with a person id 404s even for real candidates.
+export async function listJobCandidacies(jobId: number, personId: number): Promise<unknown[]> {
+  const raw = await loxoGet<unknown>(`jobs/${jobId}/candidates?person_id=${personId}&per_page=50`);
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    for (const key of ['candidates', 'results', 'data', 'items']) {
+      if (Array.isArray(obj[key])) return obj[key] as unknown[];
+    }
+  }
+  return [];
+}
+
 export type HiredVerdict = 'hired' | 'not_hired' | 'unknown';
 
 const HIRED_RE = /hire|placed|placement/i;
@@ -148,18 +164,33 @@ export async function checkPlacementHired(p: {
   if (!p.job_id || !p.person_id) {
     return { verdict: 'unknown', detail: 'placement has no job_id/person_id' };
   }
+  let candidacies: unknown[];
   try {
-    const candidacy = await getJobCandidate(p.job_id, p.person_id);
-    const { verdict, stageNames } = assessCandidacy(candidacy);
-    return { verdict, detail: stageNames.join(', ') || 'no stage field found' };
+    candidacies = await listJobCandidacies(p.job_id, p.person_id);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/→\s*404\b/.test(msg) || /→\s*410\b/.test(msg)) {
-      // Candidate is no longer on this job's pipeline at all
-      return { verdict: 'not_hired', detail: 'candidacy not found on job (404)' };
-    }
-    return { verdict: 'unknown', detail: msg };
+    return { verdict: 'unknown', detail: `candidacy lookup failed: ${msg}` };
   }
+
+  if (candidacies.length === 0) {
+    // Lookup SUCCEEDED and the person has no candidacy on this job —
+    // they were removed from the job's pipeline entirely.
+    return { verdict: 'not_hired', detail: 'no candidacy on job (removed from pipeline)' };
+  }
+
+  // A person can have multiple candidacy entries; hired on ANY counts.
+  let sawExplicitStage = false;
+  const allNames: string[] = [];
+  for (const c of candidacies) {
+    const { verdict, stageNames } = assessCandidacy(c);
+    allNames.push(...stageNames);
+    if (verdict === 'hired')     return { verdict: 'hired', detail: stageNames.join(', ') || 'hired signal' };
+    if (verdict === 'not_hired') sawExplicitStage = true;
+  }
+  if (sawExplicitStage) {
+    return { verdict: 'not_hired', detail: allNames.join(', ') || 'explicit non-hired stage' };
+  }
+  return { verdict: 'unknown', detail: allNames.join(', ') || 'no stage field found' };
 }
 
 export async function listDynamicFields(): Promise<LoxoDynamicField[]> {

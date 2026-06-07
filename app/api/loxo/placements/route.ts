@@ -100,11 +100,17 @@ export async function GET(request: NextRequest) {
         })
       )
     );
+    const excluded: { id: number; name: string; detail: string }[] = [];
     const verified = filtered.filter((p, i) => {
       const check = checks[i];
       if (check.verdict === 'not_hired') {
-        console.log(`[loxo/placements] excluding placement ${p.id} (${p.person?.full_name ?? p.person?.name ?? '?'}): not currently hired — stage: ${check.detail}`);
+        const name = p.person?.full_name ?? p.person?.name ?? '?';
+        console.log(`[loxo/placements] excluding placement ${p.id} (${name}): not currently hired — ${check.detail}`);
+        excluded.push({ id: p.id, name, detail: check.detail });
         return false;
+      }
+      if (check.verdict === 'unknown') {
+        console.log(`[loxo/placements] placement ${p.id}: stage unknown (${check.detail}) — keeping`);
       }
       return true;
     });
@@ -131,6 +137,9 @@ export async function GET(request: NextRequest) {
       ok:       true,
       placements,
       total:    placements.length,
+      hiddenCount: excluded.length,
+      // /api/loxo/placements?debug=1 → see exactly who was excluded and why
+      ...(searchParams.get('debug') ? { excluded } : {}),
       // Don't hand back a cursor for an empty page — it makes the UI
       // show a useless "Load more" button forever.
       scrollId: rawList.length > 0 ? (raw.scroll_id ?? null) : null,
