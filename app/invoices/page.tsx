@@ -45,9 +45,13 @@ interface LoxoDraft {
   deletedReason?: 'user' | 'loxo_removed' | 'not_hired';
 }
 
-// Placements must be at least this old before the portal surfaces them
-// (matches the server-side minAgeDays default in /api/loxo/placements).
-const MIN_PLACEMENT_AGE_DAYS = 7;
+// Placements must be at least this old before the portal surfaces them.
+// Override per environment with NEXT_PUBLIC_PLACEMENT_MIN_AGE_DAYS
+// (set to 0 in .env.local while testing fresh placements; unset = 7).
+const MIN_PLACEMENT_AGE_DAYS = (() => {
+  const v = Number(process.env.NEXT_PUBLIC_PLACEMENT_MIN_AGE_DAYS);
+  return Number.isFinite(v) && v >= 0 ? v : 7;
+})();
 function isAgedEnough(iso?: string): boolean {
   if (!iso) return true;
   return Date.now() - new Date(iso).getTime() >= MIN_PLACEMENT_AGE_DAYS * 24 * 60 * 60 * 1000;
@@ -343,7 +347,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const loadLoxoPlacements = useCallback(async (scrollId: string | null = null) => {
     setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
     try {
-      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&days=30` : '?days=30';
+      const qs = (scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&` : '?')
+        + `days=30&minAgeDays=${MIN_PLACEMENT_AGE_DAYS}`;
       const res = await fetch(`/api/loxo/placements${qs}`, { cache: 'no-store' });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
