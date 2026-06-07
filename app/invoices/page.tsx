@@ -15,6 +15,7 @@ import {
   splitToCc,
   formatCurrency,
   formatDate,
+  getInvoiceAmount,
 } from '@/lib/emailBuilder';
 import { generateId } from '@/lib/utils';
 import { loadInvoices, saveInvoices, loadDeletedOneDrive, saveDeletedOneDrive, DeletedOneDriveEntry } from '@/lib/storage';
@@ -137,11 +138,12 @@ function StatusBadge({ status }: { status: string }) {
 }
 
 // ── Commission editor ─────────────────────────────────────────────────
-function CommissionEditor({ recruiters, commissions, onChange, readOnly }: {
+function CommissionEditor({ recruiters, commissions, onChange, readOnly, invoiceAmount = 0 }: {
   recruiters: { name: string }[];
   commissions: RecruiterCommission[];
   onChange: (c: RecruiterCommission[]) => void;
   readOnly?: boolean;
+  invoiceAmount?: number;
 }) {
   if (recruiters.length === 0) return null;
   function updateCommission(idx: number, pct: number) {
@@ -158,6 +160,11 @@ function CommissionEditor({ recruiters, commissions, onChange, readOnly }: {
         {commissions.map((c, idx) => (
           <div key={idx} className="flex items-center gap-2">
             <div className="flex-1 text-[12px] text-[var(--text)] truncate">{c.recruiterName}</div>
+            {invoiceAmount > 0 && (
+              <div className="text-[11px] text-[var(--gray)] whitespace-nowrap">
+                {formatCurrency(Math.round(invoiceAmount * (c.commissionPercent / 100)))}
+              </div>
+            )}
             {readOnly ? (
               <div className="text-[13px] font-semibold text-[var(--blue)]">{c.commissionPercent}%</div>
             ) : (
@@ -174,6 +181,9 @@ function CommissionEditor({ recruiters, commissions, onChange, readOnly }: {
       {!readOnly && commissions.length > 1 && (
         <div className="text-[10px] text-[var(--gray)] mt-1">
           Total: {commissions.reduce((s, c) => s + c.commissionPercent, 0)}%
+          {invoiceAmount > 0 && (
+            <span> — {formatCurrency(commissions.reduce((s, c) => s + Math.round(invoiceAmount * (c.commissionPercent / 100)), 0))}</span>
+          )}
           {commissions.reduce((s, c) => s + c.commissionPercent, 0) !== 100 && (
             <span className="text-[var(--amber)] ml-1">(should sum to 100%)</span>
           )}
@@ -228,7 +238,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
 
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const logByFileId = useMemo(() => indexByFileId(logEntries), [logEntries]);
-  
+
   // Deleted items (soft-delete)
   const [deletedOneDrive, setDeletedOneDrive] = useState<DeletedOneDriveEntry[]>([]);
   const [deleteTarget, setDeleteTarget]       = useState<DeleteTarget | null>(null);
@@ -333,7 +343,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const loadLoxoPlacements = useCallback(async (scrollId: string | null = null) => {
     setLoxoPlacementsLoading(true); setLoxoPlacementsError(null);
     try {
-      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&days=30&minAgeDays=0` : '?days=30&minAgeDays=0';
+      const qs  = scrollId ? `?scroll_id=${encodeURIComponent(scrollId)}&days=30` : '?days=30';
       const res = await fetch(`/api/loxo/placements${qs}`, { cache: 'no-store' });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
@@ -911,6 +921,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                   recruiters={activeInvoice.recruiters} commissions={commissions}
                   onChange={(c) => { userHasEdited.current = false; setCommissions(c); }}
                   readOnly={invoiceStatus === 'approved'}
+                  invoiceAmount={getInvoiceAmount(activeInvoice)}
                 />
               </div>
               {isApprover ? (

@@ -60,6 +60,33 @@ function nl2br(s: string): string {
   return esc(s).replace(/\r?\n/g, '<br>');
 }
 
+// ── Invoice amount + commission math ─────────────────────────────────
+export function getInvoiceAmount(inv: PlacementInvoice): number {
+  return inv.contractType === 'contingent' ? inv.contingent.invoiceAmount
+       : inv.contractType === 'retained'   ? inv.retained.invoiceAmount
+       : 0;
+}
+
+// Per-recruiter dollar split of the invoice amount, plus totals.
+// Row amounts are individually rounded and the total is the sum of the
+// rounded rows, so the table is always internally consistent.
+export function computeCommissionSplit(invoiceAmount: number, commissions: RecruiterCommission[]): {
+  rows: Array<{ recruiterName: string; commissionPercent: number; amount: number }>;
+  totalPercent: number;
+  totalAmount: number;
+} {
+  const rows = commissions.map((c) => ({
+    recruiterName:     c.recruiterName,
+    commissionPercent: c.commissionPercent,
+    amount:            Math.round(invoiceAmount * (c.commissionPercent / 100)),
+  }));
+  return {
+    rows,
+    totalPercent: rows.reduce((s, r) => s + r.commissionPercent, 0),
+    totalAmount:  rows.reduce((s, r) => s + r.amount, 0),
+  };
+}
+
 // ── Subject line ─────────────────────────────────────────────────────
 export function buildSubject(inv: PlacementInvoice): string {
   const parts = [
@@ -153,12 +180,22 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
     lines.push('</div>');
   }
 
-  // Commission percentages
+  // Commission percentages (+ dollar split when an invoice amount exists)
   if (commissions && commissions.length > 0) {
+    const commissionBase = getInvoiceAmount(inv);
+    const split = computeCommissionSplit(commissionBase, commissions);
     lines.push('<p style="margin:14px 0 4px 0;"><strong>RECRUITER COMMISSION:</strong></p>');
     lines.push('<table cellpadding="3" cellspacing="0" style="border-collapse:collapse;margin-left:18px;font-family:Arial,sans-serif;font-size:13px;">');
-    for (const c of commissions) {
-      lines.push(`  <tr><td style="color:#666;padding-right:14px;">${esc(c.recruiterName)}:</td><td><strong>${c.commissionPercent}%</strong></td></tr>`);
+    for (const r of split.rows) {
+      const amountCell = commissionBase > 0
+        ? `<td style="padding-left:14px;">${formatCurrency(r.amount)}</td>` : '';
+      lines.push(`  <tr><td style="color:#666;padding-right:14px;">${esc(r.recruiterName)}:</td><td><strong>${r.commissionPercent}%</strong></td>${amountCell}</tr>`);
+    }
+    if (commissionBase > 0 && split.rows.length > 1) {
+      lines.push(
+        `  <tr><td colspan="3" style="border-top:1px solid #ccc;height:2px;"></td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;"><strong>Total:</strong></td><td><strong>${split.totalPercent}%</strong></td><td style="padding-left:14px;"><strong>${formatCurrency(split.totalAmount)}</strong></td></tr>`,
+      );
     }
     lines.push('</table>');
   }
@@ -283,9 +320,14 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
   }
 
   if (commissions && commissions.length > 0) {
+    const commissionBase = getInvoiceAmount(inv);
+    const split = computeCommissionSplit(commissionBase, commissions);
     lines.push('', 'RECRUITER COMMISSION:');
-    for (const c of commissions) {
-      lines.push(`  ${c.recruiterName}: ${c.commissionPercent}%`);
+    for (const r of split.rows) {
+      lines.push(`  ${r.recruiterName}: ${r.commissionPercent}%${commissionBase > 0 ? ` — ${formatCurrency(r.amount)}` : ''}`);
+    }
+    if (commissionBase > 0 && split.rows.length > 1) {
+      lines.push(`  Total: ${split.totalPercent}% — ${formatCurrency(split.totalAmount)}`);
     }
   }
 
