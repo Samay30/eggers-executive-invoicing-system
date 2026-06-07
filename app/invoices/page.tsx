@@ -16,6 +16,7 @@ import {
   formatCurrency,
   formatDate,
   getInvoiceAmount,
+  getContingentBreakdown,
 } from '@/lib/emailBuilder';
 import { generateId } from '@/lib/utils';
 import { loadInvoices, saveInvoices, loadDeletedOneDrive, saveDeletedOneDrive, DeletedOneDriveEntry } from '@/lib/storage';
@@ -193,6 +194,124 @@ function CommissionEditor({ recruiters, commissions, onChange, readOnly, invoice
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+// ── Compensation editor ───────────────────────────────────────────────
+// Structured inputs for the invoice math (salary × fee% → total).
+// Editing these updates the email preview, the invoice total, and the
+// commission split together — unlike free-text preview edits, which
+// can't be read back into the numbers.
+function CompensationEditor({ invoice, onChange, readOnly }: {
+  invoice: PlacementInvoice;
+  onChange: (inv: PlacementInvoice) => void;
+  readOnly?: boolean;
+}) {
+  const type = invoice.contractType || 'contingent';
+
+  function setContingent(field: string, value: number | string) {
+    onChange({
+      ...invoice,
+      contractType: 'contingent',
+      contingent: { ...invoice.contingent, [field]: value },
+    });
+  }
+  function setRetained(field: string, value: number | null) {
+    onChange({
+      ...invoice,
+      contractType: 'retained',
+      retained: { ...invoice.retained, [field]: value },
+    });
+  }
+  const num = (v: string) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
+
+  const inputCls = "w-full border border-[var(--border)] rounded-md px-2 py-[4px] text-[12px] text-right bg-white text-[var(--text)] outline-none focus:border-[var(--blue)] disabled:bg-[var(--bg)] disabled:text-[var(--gray-dk)]";
+  const labelCls = "text-[11px] text-[var(--gray-dk)] whitespace-nowrap";
+
+  return (
+    <div className="mb-4">
+      <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)] mb-2">
+        Compensation &amp; Fee
+      </div>
+      <div className="space-y-2">
+        <div className="flex items-center gap-2">
+          <div className={`${labelCls} flex-1`}>Contract Type</div>
+          <select value={type} disabled={readOnly}
+            onChange={(e) => onChange({ ...invoice, contractType: e.target.value as any })}
+            className="text-[12px] border border-[var(--border)] rounded-md px-2 py-[4px] bg-white text-[var(--text)] outline-none disabled:bg-[var(--bg)]">
+            <option value="contingent">Contingent</option>
+            <option value="retained">Retained</option>
+          </select>
+        </div>
+
+        {type === 'contingent' ? (
+          <>
+            <div className="flex items-center gap-2">
+              <div className={`${labelCls} flex-1`}>Base Salary ($)</div>
+              <input type="number" min="0" step="1000" disabled={readOnly}
+                value={invoice.contingent.baseSalary || ''}
+                onChange={(e) => setContingent('baseSalary', num(e.target.value))}
+                className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
+            </div>
+            <div className="flex items-center gap-2">
+              <div className={`${labelCls} flex-1`}>Fee Basis</div>
+              <select value={invoice.contingent.feeBasis || 'base_only'} disabled={readOnly}
+                onChange={(e) => setContingent('feeBasis', e.target.value)}
+                className="text-[12px] border border-[var(--border)] rounded-md px-2 py-[4px] bg-white text-[var(--text)] outline-none disabled:bg-[var(--bg)]">
+                <option value="base_only">Base Only</option>
+                <option value="base_plus_bonus">Base + Bonus</option>
+              </select>
+            </div>
+            {invoice.contingent.feeBasis === 'base_plus_bonus' && (
+              <div className="flex items-center gap-2">
+                <div className={`${labelCls} flex-1`}>Year 1 Bonus ($)</div>
+                <input type="number" min="0" step="1000" disabled={readOnly}
+                  value={invoice.contingent.year1Bonus || ''}
+                  onChange={(e) => setContingent('year1Bonus', num(e.target.value))}
+                  className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <div className={`${labelCls} flex-1`}>Contract Fee %</div>
+              <input type="number" min="0" max="100" step="0.5" disabled={readOnly}
+                value={invoice.contingent.contractFeePercent || ''}
+                onChange={(e) => setContingent('contractFeePercent', num(e.target.value))}
+                className={inputCls} style={{ maxWidth: 70 }} placeholder="0" />
+            </div>
+          </>
+        ) : (
+          <>
+            {([1, 2, 3] as const).map((n) => (
+              <div key={n} className="flex items-center gap-2">
+                <div className={`${labelCls} flex-1`}>Payment {n} ($)</div>
+                <input type="number" min="0" step="1000" disabled={readOnly}
+                  value={(invoice.retained as any)[`payment${n}`] || ''}
+                  onChange={(e) => setRetained(`payment${n}`, num(e.target.value))}
+                  className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
+              </div>
+            ))}
+            <div className="flex items-center gap-2">
+              <div className={`${labelCls} flex-1`}>This Invoice</div>
+              <select value={invoice.retained.thisInvoicePayment ?? ''} disabled={readOnly}
+                onChange={(e) => setRetained('thisInvoicePayment', e.target.value ? (Number(e.target.value) as any) : null)}
+                className="text-[12px] border border-[var(--border)] rounded-md px-2 py-[4px] bg-white text-[var(--text)] outline-none disabled:bg-[var(--bg)]">
+                <option value="">—</option>
+                <option value="1">Payment 1</option>
+                <option value="2">Payment 2</option>
+                <option value="3">Payment 3</option>
+              </select>
+            </div>
+          </>
+        )}
+
+        <div className="text-[10px] text-[var(--gray)] pt-1 border-t border-[var(--border)]">
+          Invoice total: <strong className="text-[var(--text)]">{formatCurrency(getInvoiceAmount(invoice))}</strong>
+          {type === 'contingent' && (
+            <span> ({formatCurrency(getContingentBreakdown(invoice).totalCompensation)} × {invoice.contingent.contractFeePercent || 0}%)</span>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -611,6 +730,13 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     reader.readAsBinaryString(file);
   }, [showToast]);
 
+  // ── Compensation edits (salary / fee% / payments) ─────────────────
+  const handleCompChange = useCallback((updated: PlacementInvoice) => {
+    userHasEdited.current = false; // regenerate the preview from data
+    setActiveInvoice(updated);
+    setInvoices((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+  }, []);
+
   // ── Delete (soft) + restore ───────────────────────────────────────
   // Nothing is hard-deleted: items move to the collapsed "Deleted"
   // section in the sidebar and can be restored from there. Actual files
@@ -716,7 +842,11 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     if (currentLoxoId) {
       fetch('/api/loxo/drafts', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: currentLoxoId, updates: { status: 'submitted' } }),
+        body: JSON.stringify({ id: currentLoxoId, updates: {
+          status: 'submitted',
+          invoiceData: updated,
+          invoiceAmount: getInvoiceAmount(updated),
+        } }),
       }).catch(console.warn);
       setLoxoDrafts((prev) => prev.map((d) => d.id === currentLoxoId ? { ...d, status: 'submitted' as const } : d));
     }
@@ -917,6 +1047,11 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           {activeInvoice && email && (
             <>
               <div className="p-4 border-b border-[var(--border)]">
+                <CompensationEditor
+                  invoice={activeInvoice}
+                  onChange={handleCompChange}
+                  readOnly={invoiceStatus === 'approved'}
+                />
                 <CommissionEditor
                   recruiters={activeInvoice.recruiters} commissions={commissions}
                   onChange={(c) => { userHasEdited.current = false; setCommissions(c); }}
