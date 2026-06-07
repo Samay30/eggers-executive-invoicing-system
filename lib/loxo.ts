@@ -14,6 +14,8 @@ export interface LoxoPlacement {
   salary?:               number;
   bonus?:                number;
   notes?:                string;
+  fee?:                  number | string;
+  fee_percentage?:       number | string;
   dynamic_fields?:       LoxoDynamicField[];
   out_of_building_date?: string;
   first_time_client?:    boolean;
@@ -27,6 +29,9 @@ export interface LoxoJob {
   company_id:       number;
   job_owners?:      LoxoUser[];
   job_contacts?:    LoxoJobContact[];
+  // Fee fields — names vary by tenant configuration
+  fee?:             number | string;
+  fee_percentage?:  number | string;
 }
 
 export interface LoxoPerson {

@@ -88,9 +88,20 @@ export function mapLoxoToInvoice(
   let contractType: ContractType = '';
   if (contractTypeRaw.includes('contingent'))  contractType = 'contingent';
   else if (contractTypeRaw.includes('retain')) contractType = 'retained';
+  // Default: if the contract_type custom field isn't set in Loxo, treat
+  // the placement as contingent so the salary × fee% math can run.
+  // (The approver can still adjust before sending.)
+  if (!contractType) contractType = 'contingent';
   inv.contractType = contractType;
 
-  const feePct      = Number(customField(df, SLUG_FEE_PERCENTAGE, 0));
+  // Fee % — custom field first, then placement/job fee fields.
+  // Values like 0.25 are treated as fractions (→ 25%).
+  let feePct =
+    Number(customField(df, SLUG_FEE_PERCENTAGE, 0)) ||
+    Number(placement.fee_percentage ?? placement.fee ?? 0) ||
+    Number(job.fee_percentage ?? job.fee ?? 0) || 0;
+  if (!Number.isFinite(feePct) || feePct < 0) feePct = 0;
+  if (feePct > 0 && feePct <= 1) feePct = Math.round(feePct * 10000) / 100;
   const feeBasisRaw = customField<string>(df, SLUG_FEE_BASIS, '').toLowerCase();
   const feeBasis: FeeBasis =
     feeBasisRaw.includes('bonus') ? 'base_plus_bonus'

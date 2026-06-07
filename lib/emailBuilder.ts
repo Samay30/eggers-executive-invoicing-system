@@ -61,10 +61,35 @@ function nl2br(s: string): string {
 }
 
 // ── Invoice amount + commission math ─────────────────────────────────
+// The invoice total is DERIVED live, not read from a stored field:
+//   contingent: total comp (salary [+ bonus]) × fee%  →  invoice total
+//   retained:   the selected payment of the schedule
+// Stored invoiceAmount is only a fallback when derivation yields nothing.
+
+export function getContingentBreakdown(inv: PlacementInvoice): { totalCompensation: number; invoiceAmount: number } {
+  const c = inv.contingent;
+  if (!c) return { totalCompensation: 0, invoiceAmount: 0 };
+  const totalCompensation = c.feeBasis === 'base_plus_bonus'
+    ? (c.baseSalary || 0) + (c.year1Bonus || 0)
+    : (c.baseSalary || 0);
+  const derived = Math.round(totalCompensation * ((c.contractFeePercent || 0) / 100));
+  return {
+    totalCompensation,
+    invoiceAmount: derived > 0 ? derived : Math.round(c.invoiceAmount || 0),
+  };
+}
+
 export function getInvoiceAmount(inv: PlacementInvoice): number {
-  return inv.contractType === 'contingent' ? inv.contingent.invoiceAmount
-       : inv.contractType === 'retained'   ? inv.retained.invoiceAmount
-       : 0;
+  if (inv.contractType === 'retained') {
+    const r = inv.retained;
+    if (!r) return 0;
+    const byPayment = r.thisInvoicePayment
+      ? [0, r.payment1, r.payment2, r.payment3][r.thisInvoicePayment] || 0
+      : 0;
+    return Math.round(byPayment > 0 ? byPayment : (r.invoiceAmount || 0));
+  }
+  // contingent — also covers unspecified contract type with comp data
+  return getContingentBreakdown(inv).invoiceAmount;
 }
 
 // Per-recruiter dollar split of the invoice amount, plus totals.
@@ -226,7 +251,10 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
   lines.push('<p style="margin:18px 0 4px 0;"><strong>COMPENSATION &amp; FEE BREAKDOWN:</strong></p>');
   lines.push('<table cellpadding="3" cellspacing="0" style="border-collapse:collapse;margin-left:18px;font-family:Arial,sans-serif;font-size:13px;">');
 
-  if (inv.contractType === 'contingent') {
+  const contingentBreakdown = getContingentBreakdown(inv);
+  const effectiveType = inv.contractType
+    || (contingentBreakdown.totalCompensation > 0 ? 'contingent' : '');
+  if (effectiveType === 'contingent') {
     const basisText = inv.contingent.feeBasis === 'base_plus_bonus'
       ? 'Base + Year 1 Bonus'
       : 'Base Salary Only';
@@ -241,7 +269,7 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
       lines.push(`  <tr><td style="color:#666;padding-right:14px;">Year 1 Bonus:</td><td>${formatCurrency(inv.contingent.year1Bonus)}</td></tr>`);
     }
     lines.push(
-      `  <tr><td style="color:#666;padding-right:14px;"><strong>Total Compensation:</strong></td><td><strong>${formatCurrency(inv.contingent.totalCompensation)}</strong></td></tr>`,
+      `  <tr><td style="color:#666;padding-right:14px;"><strong>Total Compensation:</strong></td><td><strong>${formatCurrency(contingentBreakdown.totalCompensation)}</strong></td></tr>`,
     );
   } else if (inv.contractType === 'retained') {
     lines.push(
@@ -262,11 +290,7 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
   }
   lines.push('</table>');
 
-  const invoiceAmount = inv.contractType === 'contingent'
-    ? inv.contingent.invoiceAmount
-    : inv.contractType === 'retained'
-      ? inv.retained.invoiceAmount
-      : 0;
+  const invoiceAmount = getInvoiceAmount(inv);
 
   lines.push(
     '<div style="border-top:3px double #1F4F8A;border-bottom:3px double #1F4F8A;padding:10px 0;margin:18px 0;text-align:center;font-family:Arial,sans-serif;">',
@@ -348,7 +372,9 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
   lines.push(`  Official Start Date:   ${formatDate(inv.officialStartDate) || '—'}`);
 
   lines.push('', 'COMPENSATION & FEE BREAKDOWN:', '');
-  if (inv.contractType === 'contingent') {
+  const ptBreakdown = getContingentBreakdown(inv);
+  const ptType = inv.contractType || (ptBreakdown.totalCompensation > 0 ? 'contingent' : '');
+  if (ptType === 'contingent') {
     const basisText = inv.contingent.feeBasis === 'base_plus_bonus'
       ? 'Base + Year 1 Bonus' : 'Base Salary Only';
     lines.push(
@@ -361,7 +387,7 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
     if (inv.contingent.feeBasis === 'base_plus_bonus') {
       lines.push(`  Year 1 Bonus:          ${formatCurrency(inv.contingent.year1Bonus)}`);
     }
-    lines.push(`  Total Compensation:    ${formatCurrency(inv.contingent.totalCompensation)}`);
+    lines.push(`  Total Compensation:    ${formatCurrency(ptBreakdown.totalCompensation)}`);
   } else if (inv.contractType === 'retained') {
     lines.push(
       `  Contract Type:         Retained Search`,
@@ -377,11 +403,7 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
     }
   }
 
-  const invoiceAmount = inv.contractType === 'contingent'
-    ? inv.contingent.invoiceAmount
-    : inv.contractType === 'retained'
-      ? inv.retained.invoiceAmount
-      : 0;
+  const invoiceAmount = getInvoiceAmount(inv);
 
   lines.push(
     '',

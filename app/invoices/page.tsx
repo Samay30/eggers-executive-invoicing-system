@@ -568,10 +568,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         institutionName:   inv.institutionName,
         recruiter:         inv.recruiters?.[0]?.name ?? '',
         officialStartDate: inv.officialStartDate,
-        invoiceAmount:
-          inv.contractType === 'contingent' ? inv.contingent.invoiceAmount
-          : inv.contractType === 'retained'  ? inv.retained.invoiceAmount
-          : 0,
+        invoiceAmount: getInvoiceAmount(inv),
         invoiceData: data.invoiceData,
       };
       // Save to OneDrive drafts store
@@ -782,9 +779,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         throw new Error(d.error || 'Invoice email send failed');
       }
 
-      const calAmount =
-        invoiceForSend.contractType === 'contingent' ? invoiceForSend.contingent.invoiceAmount
-        : invoiceForSend.contractType === 'retained'  ? invoiceForSend.retained.invoiceAmount : 0;
+      const calAmount = getInvoiceAmount(invoiceForSend);
       // Outlook calendar invite for the candidate's start date — non-fatal
       // if it fails (the invoice email already went out).
       try {
@@ -1426,9 +1421,7 @@ function SubmitPanel({ invoice, email, submitting, onSubmit }: {
 }) {
   const status    = (invoice.status as string) || 'draft';
   const canSubmit = status === 'draft';
-  const invoiceAmount =
-    invoice.contractType === 'contingent' ? invoice.contingent.invoiceAmount
-    : invoice.contractType === 'retained'  ? invoice.retained.invoiceAmount : 0;
+  const invoiceAmount = getInvoiceAmount(invoice);
   return (
     <div className="p-4">
       <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)] mb-3">Workflow</div>
@@ -1473,9 +1466,7 @@ function ApprovePanel({ invoice, email, sending, onApprove }: {
   const recipients = buildRecipientList(invoice);
   const { to, cc } = splitToCc(recipients);
   const status     = (invoice.status as string) || 'draft';
-  const invoiceAmount =
-    invoice.contractType === 'contingent' ? invoice.contingent.invoiceAmount
-    : invoice.contractType === 'retained'  ? invoice.retained.invoiceAmount : 0;
+  const invoiceAmount = getInvoiceAmount(invoice);
   return (
     <div className="p-4">
       <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)] mb-2">Recipients</div>
