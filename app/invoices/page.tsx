@@ -41,7 +41,7 @@ interface LoxoDraft {
   // sidebar's collapsed "Deleted" section instead.
   deleted?:       boolean;
   deletedAt?:     string;
-  deletedReason?: 'user' | 'loxo_removed';
+  deletedReason?: 'user' | 'loxo_removed' | 'not_hired';
 }
 
 // What the delete-confirmation modal is acting on
@@ -384,26 +384,32 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         const res = await fetch(`/api/loxo/verify?ids=${encodeURIComponent(ids)}`, { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        const removed: number[] = Array.isArray(data.removed) ? data.removed : [];
-        if (removed.length === 0) return;
+        const removed:  number[] = Array.isArray(data.removed)  ? data.removed  : [];
+        const notHired: number[] = Array.isArray(data.notHired) ? data.notHired : [];
+        if (removed.length === 0 && notHired.length === 0) return;
 
-        const removedSet = new Set(removed);
+        const removedSet  = new Set(removed);
+        const notHiredSet = new Set(notHired);
+        const reasonFor = (pid: number): 'loxo_removed' | 'not_hired' =>
+          removedSet.has(pid) ? 'loxo_removed' : 'not_hired';
+        const flagged = (pid: number) => removedSet.has(pid) || notHiredSet.has(pid);
         const now = new Date().toISOString();
         // Persist the soft-delete to the OneDrive drafts store
         for (const d of loxoDrafts) {
-          if (!d.deleted && removedSet.has(d.placementId)) {
+          if (!d.deleted && flagged(d.placementId)) {
             fetch('/api/loxo/drafts', {
               method: 'PUT', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ id: d.id, updates: { deleted: true, deletedAt: now, deletedReason: 'loxo_removed' } }),
+              body: JSON.stringify({ id: d.id, updates: { deleted: true, deletedAt: now, deletedReason: reasonFor(d.placementId) } }),
             }).catch(console.warn);
           }
         }
         setLoxoDrafts((prev) => prev.map((d) =>
-          !d.deleted && removedSet.has(d.placementId)
-            ? { ...d, deleted: true, deletedAt: now, deletedReason: 'loxo_removed' as const }
+          !d.deleted && flagged(d.placementId)
+            ? { ...d, deleted: true, deletedAt: now, deletedReason: reasonFor(d.placementId) }
             : d
         ));
-        showToast(`${removed.length} placement${removed.length === 1 ? '' : 's'} removed in Loxo — moved to Deleted`, 'success');
+        const total = removed.length + notHired.length;
+        showToast(`${total} placement${total === 1 ? '' : 's'} no longer valid in Loxo — moved to Deleted`, 'success');
       } catch { /* verification is best-effort */ }
     })();
   }, [loxoDrafts, loxoPlacements, loxoDraftsLoading, loxoPlacementsLoading, loxoPlacementsError, showToast]);
@@ -1042,7 +1048,9 @@ function SidebarPanel(p: SidebarPanelProps) {
         title: d.candidateFullName || `Placement #${d.placementId}`,
         subtitle: d.institutionName || 'Loxo',
         status: d.status, deletedAt: d.deletedAt || '',
-        reason: d.deletedReason === 'loxo_removed' ? 'Removed in Loxo' : undefined,
+        reason: d.deletedReason === 'loxo_removed' ? 'Removed in Loxo'
+              : d.deletedReason === 'not_hired'    ? 'No longer hired in Loxo'
+              : undefined,
       });
     }
     for (const inv of p.invoices) {

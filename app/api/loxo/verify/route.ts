@@ -1,19 +1,22 @@
 // app/api/loxo/verify/route.ts
-// Verifies whether placement IDs still exist in Loxo.
-// Used to detect placements that were deleted/removed on the Loxo side
-// after a draft was already created in this system — those drafts get
-// moved to the "Deleted" section instead of still showing as placed.
+// Verifies whether placement IDs are still valid in Loxo.
+// "Valid" means BOTH:
+//   1. the placement record still exists (not deleted in Loxo), AND
+//   2. the candidate is CURRENTLY in a Hired/Placed stage on that job
+//      (a placement record outlives accidental stage moves — someone
+//      briefly moved to Hired then back to Rejected leaves the record
+//      behind, which is how wrong candidates end up looking placed).
 //
 // GET /api/loxo/verify?ids=123,456,789
-//   → { ok: true, removed: number[], existing: number[], unknown: number[] }
+//   → { ok: true, removed: number[], notHired: number[], existing: number[], unknown: number[] }
 //
-// IMPORTANT: only an explicit 404 from Loxo counts as "removed".
-// Any other failure (timeout, 500, auth) goes into `unknown` so a
-// transient Loxo outage can never accidentally mark real placements
-// as deleted.
+// IMPORTANT: only positive evidence lands an id in `removed` (404 on the
+// placement) or `notHired` (explicit non-hired stage / candidacy 404).
+// Any other failure goes into `unknown` so a transient Loxo outage can
+// never accidentally flag real placements.
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getPlacement } from '@/lib/loxo';
+import { getPlacement, checkPlacementHired } from '@/lib/loxo';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -37,26 +40,42 @@ export async function GET(request: NextRequest) {
   }
 
   const removed:  number[] = [];
+  const notHired: number[] = [];
   const existing: number[] = [];
   const unknown:  number[] = [];
 
-  const results = await Promise.allSettled(ids.map((id) => getPlacement(id)));
-
-  results.forEach((result, i) => {
-    const id = ids[i];
-    if (result.status === 'fulfilled') {
-      existing.push(id);
+  await Promise.all(ids.map(async (id) => {
+    let placement;
+    try {
+      placement = await getPlacement(id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // loxoGet errors look like: "Loxo GET /placements/123 → 404: ..."
+      if (/→\s*404\b/.test(msg) || /→\s*410\b/.test(msg)) {
+        removed.push(id);
+      } else {
+        unknown.push(id);
+        console.warn(`[loxo/verify] could not verify placement ${id}:`, msg);
+      }
       return;
     }
-    const msg = result.reason instanceof Error ? result.reason.message : String(result.reason);
-    // loxoGet errors look like: "Loxo GET /placements/123 → 404: ..."
-    if (/→\s*404\b/.test(msg) || /→\s*410\b/.test(msg)) {
-      removed.push(id);
-    } else {
-      unknown.push(id);
-      console.warn(`[loxo/verify] could not verify placement ${id}:`, msg);
-    }
-  });
 
-  return NextResponse.json({ ok: true, removed, existing, unknown });
+    // Placement record exists — is the candidate still actually hired?
+    const check = await checkPlacementHired({
+      id,
+      job_id:    placement.job_id,
+      person_id: placement.person_id,
+    });
+    if (check.verdict === 'not_hired') {
+      console.log(`[loxo/verify] placement ${id}: candidate not currently hired — ${check.detail}`);
+      notHired.push(id);
+    } else if (check.verdict === 'hired') {
+      existing.push(id);
+    } else {
+      existing.push(id); // unknown stage → keep, never flag on guesswork
+      console.log(`[loxo/verify] placement ${id}: stage unknown (${check.detail}) — keeping`);
+    }
+  }));
+
+  return NextResponse.json({ ok: true, removed, notHired, existing, unknown });
 }

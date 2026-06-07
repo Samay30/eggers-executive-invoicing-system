@@ -91,6 +91,77 @@ export async function getCompany(id: number): Promise<LoxoCompany> {
   return loxoGet<LoxoCompany>(`companies/${id}`);
 }
 
+// ── Hired-stage verification ──────────────────────────────────────────
+// A Loxo placement RECORD is created when a candidate is moved to the
+// Hired stage — but the record survives if they're later moved back
+// (e.g. to Rejected). So a placement existing does NOT mean the person
+// is currently hired. The authoritative signal is the candidacy's
+// current workflow stage on that job: GET jobs/{job_id}/candidates/{person_id}.
+
+export async function getJobCandidate(jobId: number, personId: number): Promise<Record<string, unknown>> {
+  return loxoGet<Record<string, unknown>>(`jobs/${jobId}/candidates/${personId}`);
+}
+
+export type HiredVerdict = 'hired' | 'not_hired' | 'unknown';
+
+const HIRED_RE = /hire|placed|placement/i;
+
+// Pull stage-ish names out of a candidacy payload without assuming an
+// exact schema (Loxo's OpenAPI spec doesn't publish response shapes).
+// Explicit stage fields are authoritative; activity-type names are only
+// used as a POSITIVE signal (latest activity can be "Left Voicemail"
+// while the stage is Hired, so activities must never count against).
+function collectNames(obj: unknown, keys: RegExp, depth = 0): string[] {
+  if (!obj || typeof obj !== 'object' || depth > 3) return [];
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (keys.test(k)) {
+      if (typeof v === 'string') out.push(v);
+      else if (v && typeof v === 'object' && typeof (v as any).name === 'string') out.push((v as any).name);
+    }
+    if (v && typeof v === 'object') out.push(...collectNames(v, keys, depth + 1));
+  }
+  return out;
+}
+
+export function assessCandidacy(candidacy: unknown): { verdict: HiredVerdict; stageNames: string[] } {
+  const stageNames    = collectNames(candidacy, /(workflow_stage|pipeline_stage|^stage$|stage_name|job_stage)/i);
+  const activityNames = collectNames(candidacy, /(activity_type|latest_activity)/i);
+
+  if ([...stageNames, ...activityNames].some((n) => HIRED_RE.test(n))) {
+    return { verdict: 'hired', stageNames };
+  }
+  if (stageNames.length > 0) {
+    // We positively found the current stage and it isn't Hired/Placed
+    return { verdict: 'not_hired', stageNames };
+  }
+  return { verdict: 'unknown', stageNames: activityNames };
+}
+
+// Verify whether a placement's candidate is CURRENTLY hired on that job.
+// Conservative: only explicit evidence produces 'not_hired'; any
+// ambiguity or transient failure produces 'unknown' (treated as hired
+// by callers so real placements are never hidden by guesswork).
+export async function checkPlacementHired(p: {
+  id: number; job_id?: number; person_id?: number;
+}): Promise<{ verdict: HiredVerdict; detail: string }> {
+  if (!p.job_id || !p.person_id) {
+    return { verdict: 'unknown', detail: 'placement has no job_id/person_id' };
+  }
+  try {
+    const candidacy = await getJobCandidate(p.job_id, p.person_id);
+    const { verdict, stageNames } = assessCandidacy(candidacy);
+    return { verdict, detail: stageNames.join(', ') || 'no stage field found' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/→\s*404\b/.test(msg) || /→\s*410\b/.test(msg)) {
+      // Candidate is no longer on this job's pipeline at all
+      return { verdict: 'not_hired', detail: 'candidacy not found on job (404)' };
+    }
+    return { verdict: 'unknown', detail: msg };
+  }
+}
+
 export async function listDynamicFields(): Promise<LoxoDynamicField[]> {
   const data = await loxoGet<LoxoDynamicField[] | { dynamic_fields: LoxoDynamicField[] }>('dynamic_fields');
   return Array.isArray(data) ? data : (data as { dynamic_fields: LoxoDynamicField[] }).dynamic_fields ?? [];

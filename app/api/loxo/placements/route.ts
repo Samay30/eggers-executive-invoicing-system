@@ -8,6 +8,7 @@
 // GET /api/loxo/placements?days=60              — override lookback (default 30)
 
 import { NextRequest, NextResponse } from 'next/server';
+import { checkPlacementHired } from '@/lib/loxo';
 
 const AGENCY_SLUG = process.env.LOXO_AGENCY_SLUG ?? 'eggers-executive-search';
 const BASE        = `https://pod4.app.loxo.co/api/${AGENCY_SLUG}`;
@@ -84,7 +85,31 @@ export async function GET(request: NextRequest) {
       return new Date(p.created_at).getTime() >= sinceMs;
     });
 
-    const placements = filtered.map((p) => ({
+    // ── Verify each candidate is CURRENTLY hired on that job ────────
+    // A placement record outlives accidental stage moves (e.g. someone
+    // briefly moved to Hired, then back to Rejected) — without this
+    // check, those wrong candidates show up as placed. Only placements
+    // POSITIVELY identified as not-hired are excluded; if the stage
+    // can't be determined the placement stays visible.
+    const checks = await Promise.all(
+      filtered.map((p) =>
+        checkPlacementHired({
+          id:        p.id,
+          job_id:    p.job_id    ?? p.job?.id,
+          person_id: p.person_id ?? p.person?.id,
+        })
+      )
+    );
+    const verified = filtered.filter((p, i) => {
+      const check = checks[i];
+      if (check.verdict === 'not_hired') {
+        console.log(`[loxo/placements] excluding placement ${p.id} (${p.person?.full_name ?? p.person?.name ?? '?'}): not currently hired — stage: ${check.detail}`);
+        return false;
+      }
+      return true;
+    });
+
+    const placements = verified.map((p) => ({
       id:               p.id,
       jobId:            p.job_id    ?? p.job?.id,
       personId:         p.person_id ?? p.person?.id,
@@ -106,7 +131,9 @@ export async function GET(request: NextRequest) {
       ok:       true,
       placements,
       total:    placements.length,
-      scrollId: raw.scroll_id ?? null,
+      // Don't hand back a cursor for an empty page — it makes the UI
+      // show a useless "Load more" button forever.
+      scrollId: rawList.length > 0 ? (raw.scroll_id ?? null) : null,
     });
 
   } catch (err) {
