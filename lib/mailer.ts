@@ -20,6 +20,7 @@
 //                          invite on approval. Defaults to Jason.
 
 import nodemailer from 'nodemailer';
+import { getAccessToken } from '@/lib/graph';
 
 // ── Transport (created once per server instance) ─────────────────────
 let _transporter: nodemailer.Transporter | null = null;
@@ -66,23 +67,42 @@ export interface SendArgs {
   icsContent?: string;
 }
 
-export async function sendMail(args: SendArgs): Promise<{ messageId: string; redirectedTo?: string }> {
-  const transporter = getTransporter();
+// Provider selection:
+//   EMAIL_PROVIDER=graph  → Microsoft Graph sendMail (recommended; not
+//                           affected by security defaults / SMTP AUTH).
+//                           Requires the Graph app to have the Mail.Send
+//                           APPLICATION permission with admin consent, and
+//                           GRAPH_MAIL_SENDER set to the sending mailbox UPN.
+//   EMAIL_PROVIDER=smtp   → Nodemailer over SMTP (default if unset).
+function useGraph(): boolean {
+  return (process.env.EMAIL_PROVIDER || '').toLowerCase() === 'graph';
+}
 
+export async function sendMail(args: SendArgs): Promise<{ messageId: string; redirectedTo?: string }> {
   let to = args.to;
   let cc = (args.cc || []).filter(Boolean);
   let subject = args.subject;
-  const headers: Record<string, string> = {};
+  let originalRecipients: string | undefined;
   let redirectedTo: string | undefined;
 
   const testRecipient = (process.env.EMAIL_TEST_RECIPIENT || '').trim();
   if (testRecipient) {
-    headers['X-Original-Recipients'] = [to, ...cc].join(', ');
+    originalRecipients = [to, ...cc].join(', ');
     to = testRecipient;
     cc = [];
     subject = `[TEST] ${subject}`;
     redirectedTo = testRecipient;
   }
+
+  if (useGraph()) {
+    const messageId = await sendViaGraph({ ...args, to, cc, subject, originalRecipients });
+    return { messageId, redirectedTo };
+  }
+
+  // ── SMTP (Nodemailer) ──
+  const transporter = getTransporter();
+  const headers: Record<string, string> = {};
+  if (originalRecipients) headers['X-Original-Recipients'] = originalRecipients;
 
   const info = await transporter.sendMail({
     from: getFromAddress(),
@@ -99,6 +119,56 @@ export async function sendMail(args: SendArgs): Promise<{ messageId: string; red
   });
 
   return { messageId: info.messageId, redirectedTo };
+}
+
+// ── Microsoft Graph sendMail ──────────────────────────────────────────
+async function sendViaGraph(args: SendArgs & {
+  to: string; cc: string[]; subject: string; originalRecipients?: string;
+}): Promise<string> {
+  const sender = (process.env.GRAPH_MAIL_SENDER || bareAddress(getFromAddress())).trim();
+  if (!sender) throw new Error('GRAPH_MAIL_SENDER not set (mailbox UPN to send from).');
+
+  const token = await getAccessToken();
+
+  const toRecipients = [args.to].filter(Boolean).map((e) => ({ emailAddress: { address: bareAddress(e) } }));
+  const ccRecipients = args.cc.map((e) => ({ emailAddress: { address: bareAddress(e) } }));
+
+  const message: Record<string, unknown> = {
+    subject: args.subject,
+    body: { contentType: 'HTML', content: args.html ?? args.text ?? '' },
+    toRecipients,
+    ...(ccRecipients.length > 0 ? { ccRecipients } : {}),
+    ...(args.replyTo ? { replyTo: [{ emailAddress: { address: bareAddress(args.replyTo) } }] } : {}),
+  };
+
+  // X-Original-Recipients (test mode) as an internet message header
+  if (args.originalRecipients) {
+    message.internetMessageHeaders = [{ name: 'X-Original-Recipients', value: args.originalRecipients.slice(0, 998) }];
+  }
+
+  // Calendar invite — attach the ICS as a text/calendar REQUEST so Outlook
+  // renders it as a meeting and places it on the recipient's calendar.
+  if (args.icsContent) {
+    message.attachments = [{
+      '@odata.type': '#microsoft.graph.fileAttachment',
+      name: 'invite.ics',
+      contentType: 'text/calendar; method=REQUEST; charset=UTF-8',
+      contentBytes: Buffer.from(args.icsContent, 'utf-8').toString('base64'),
+    }];
+  }
+
+  const res = await fetch(`https://graph.microsoft.com/v1.0/users/${encodeURIComponent(sender)}/sendMail`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, saveToSentItems: true }),
+  });
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`Graph sendMail failed ${res.status}: ${detail.slice(0, 300)}`);
+  }
+  // Graph sendMail returns 202 Accepted with no body / message id
+  return `graph-${Date.now()}`;
 }
 
 // ── Outlook calendar invite (ICS, method=REQUEST) ────────────────────
