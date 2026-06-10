@@ -14,7 +14,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
 import {
   sendMail,
-  createCalendarEvent,
   buildStartDateInviteICS,
   getCalendarInviteRecipient,
   CalendarInviteInput,
@@ -57,9 +56,6 @@ export async function POST(request: NextRequest) {
   const subject = body.subject && body.subject.trim() ? body.subject.trim() : summary;
 
   // ISO date for the Graph event (YYYY-MM-DD)
-  const isoStart = body.officialStartDate && /^\d{4}-\d{2}-\d{2}$/.test(body.officialStartDate)
-    ? body.officialStartDate
-    : `${startDateCompact.slice(0, 4)}-${startDateCompact.slice(4, 6)}-${startDateCompact.slice(6, 8)}`;
 
   // Body: the full invoice HTML, or a simple summary fallback
   const htmlBody = body.htmlDetails && body.htmlDetails.trim().length > 0
@@ -71,25 +67,10 @@ export async function POST(request: NextRequest) {
         '</div>',
       ].join('\n');
 
-  const useGraph = (process.env.EMAIL_PROVIDER || '').toLowerCase() === 'graph';
-
+  // Single meeting-request email — Mail.Send only, no Calendars permission.
+  // Jason is the attendee (ICS), everyone else CC'd, invoice details in body.
+  // Works identically on Graph sendMail and SMTP.
   try {
-    if (useGraph) {
-      const result = await createCalendarEvent({
-        attendee,
-        optionalAttendees: cc,
-        subject,
-        htmlBody,
-        startDate: isoStart,
-        invoiceId: body.invoiceId,
-      });
-      if (result.redirectedTo) {
-        console.log(`[calendar-invite] TEST MODE — event redirected to ${result.redirectedTo} (original: ${attendee}, cc: ${cc.join(', ')})`);
-      }
-      return NextResponse.json({ ok: true, mode: 'graph-event', sentTo: result.sentTo, testRedirect: result.redirectedTo || null });
-    }
-
-    // SMTP — single meeting-request email, full details in body, others CC'd
     const result = await sendMail({
       to:         attendee,
       cc,
@@ -102,7 +83,7 @@ export async function POST(request: NextRequest) {
     if (result.redirectedTo) {
       console.log(`[calendar-invite] TEST MODE — redirected to ${result.redirectedTo} (original: ${attendee}, cc: ${cc.join(', ')})`);
     }
-    return NextResponse.json({ ok: true, mode: 'smtp-ics', sentTo: result.redirectedTo || attendee, testRedirect: result.redirectedTo || null });
+    return NextResponse.json({ ok: true, mode: 'ics', sentTo: result.redirectedTo || attendee, testRedirect: result.redirectedTo || null });
 
   } catch (err: any) {
     console.error('[email/calendar-invite] failed:', err?.message || err);
