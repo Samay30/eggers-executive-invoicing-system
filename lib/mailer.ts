@@ -181,6 +181,11 @@ export async function createCalendarEvent(args: {
 
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
+    // The event was already created on a prior attempt (same transactionId).
+    // That's success, not failure — don't create a duplicate, don't error.
+    if (res.status === 409 || /TransactionId|already been used|existingEventId/i.test(detail)) {
+      return { ok: true, sentTo: attendee, redirectedTo };
+    }
     throw new Error(`Graph create event failed ${res.status}: ${detail.slice(0, 300)}`);
   }
   return { ok: true, sentTo: attendee, redirectedTo };
