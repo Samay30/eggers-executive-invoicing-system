@@ -86,28 +86,6 @@ interface LoxoPlacementSummary {
 // On approval, the server emails a meeting request (ICS, method=REQUEST)
 // to Jason's Outlook for the candidate's official start date.
 // See app/api/email/calendar-invite/route.ts.
-async function sendOutlookCalendarInvite(invoice: PlacementInvoice, invoiceAmount: number, htmlDetails: string): Promise<void> {
-  const res = await fetch('/api/email/calendar-invite', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      invoiceId:          invoice.id,
-      candidateFullName:  invoice.candidateFullName,
-      newPosition:        invoice.newPosition,
-      institutionName:    invoice.institutionName,
-      bankLocationMarket: invoice.bankLocationMarket,
-      officialStartDate:  invoice.officialStartDate,
-      approvedBy:         invoice.approvedBy || 'Adrian',
-      invoiceAmount,
-      htmlDetails,
-    }),
-  });
-  if (!res.ok) {
-    const d = await res.json().catch(() => ({}));
-    throw new Error(d.error || 'Calendar invite send failed');
-  }
-}
-
 const COMMISSION_OPTIONS = [10, 20, 25, 30, 33, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 100];
 
 // ── Auth gate ─────────────────────────────────────────────────────────
@@ -897,27 +875,32 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       const allCc = extraCc.trim() ? [...email.ccEmails, extraCc.trim()] : email.ccEmails;
       const htmlContent   = (activeInvoice as any).overrideHtml || editableHtml;
       const replyTo       = activeInvoice.recruiters[0]?.email || email.toEmail;
+      const calAmount     = getInvoiceAmount(invoiceForSend);
 
-      const sendRes = await fetch('/api/email/send', {
+      // Single send: ONE calendar invite to Jason (attendee) with everyone
+      // else (Aaron + Adrian + recruiters) CC'd, and the full invoice
+      // details in the body. No separate invoice email.
+      const cc = [email.toEmail, ...allCc].filter(Boolean).filter((a, i, arr) => arr.indexOf(a) === i);
+      const calRes = await fetch('/api/email/calendar-invite', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          to: email.toEmail, cc: allCc,
-          subject: email.subject, html: htmlContent, replyTo,
+          invoiceId:          invoiceForSend.id,
+          candidateFullName:  invoiceForSend.candidateFullName,
+          newPosition:        invoiceForSend.newPosition,
+          institutionName:    invoiceForSend.institutionName,
+          bankLocationMarket: invoiceForSend.bankLocationMarket,
+          officialStartDate:  invoiceForSend.officialStartDate,
+          approvedBy:         invoiceForSend.approvedBy || 'Adrian',
+          invoiceAmount:      calAmount,
+          htmlDetails:        htmlContent,
+          subject:            email.subject,
+          cc,
+          replyTo,
         }),
       });
-      if (!sendRes.ok) {
-        const d = await sendRes.json().catch(() => ({} as any));
-        throw new Error(d.error || 'Invoice email send failed');
-      }
-
-      const calAmount = getInvoiceAmount(invoiceForSend);
-      // Outlook calendar invite for the candidate's start date — non-fatal
-      // if it fails (the invoice email already went out).
-      try {
-        await sendOutlookCalendarInvite(invoiceForSend, calAmount, htmlContent);
-      } catch (calErr: any) {
-        console.warn('[calendar-invite] failed:', calErr?.message || calErr);
-        showToast('Invoice sent, but calendar invite failed', 'error');
+      if (!calRes.ok) {
+        const d = await calRes.json().catch(() => ({} as any));
+        throw new Error(d.error || 'Calendar invite send failed');
       }
 
       // Tracker — commissions correctly in dep array

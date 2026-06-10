@@ -129,6 +129,7 @@ export async function sendMail(args: SendArgs): Promise<{ messageId: string; red
 // The event body carries the full invoice details (HTML).
 export async function createCalendarEvent(args: {
   attendee:   string;   // who the invite goes to (e.g. Jason)
+  optionalAttendees?: string[]; // CC'd recipients (Aaron, Adrian, recruiters)
   subject:    string;
   htmlBody:   string;   // full invoice details
   startDate:  string;   // ISO YYYY-MM-DD (all-day)
@@ -137,11 +138,12 @@ export async function createCalendarEvent(args: {
   const sender = (process.env.GRAPH_MAIL_SENDER || bareAddress(getFromAddress())).trim();
   if (!sender) throw new Error('GRAPH_MAIL_SENDER not set (mailbox UPN to create the event on).');
 
-  // Test-mode: redirect the attendee to the test recipient
+  // Test-mode: redirect the attendee to the test recipient, drop CC'd
   let attendee = args.attendee;
+  let optional = args.optionalAttendees || [];
   let redirectedTo: string | undefined;
   const testRecipient = (process.env.EMAIL_TEST_RECIPIENT || '').trim();
-  if (testRecipient) { attendee = testRecipient; redirectedTo = testRecipient; }
+  if (testRecipient) { attendee = testRecipient; optional = []; redirectedTo = testRecipient; }
 
   // All-day event: midnight-to-next-midnight in a fixed tz (Eggers = Central)
   const tz = process.env.CALENDAR_TIMEZONE || 'Central Standard Time';
@@ -153,6 +155,10 @@ export async function createCalendarEvent(args: {
   const endYmd = next.toISOString().split('T')[0];
 
   const token = await getAccessToken();
+  const attendees: Array<Record<string, unknown>> = [
+    { emailAddress: { address: bareAddress(attendee) }, type: 'required' },
+    ...optional.map((e) => ({ emailAddress: { address: bareAddress(e) }, type: 'optional' })),
+  ];
   const res = await fetch(`https://graph.microsoft.com/v1.0/users/${encodeURIComponent(sender)}/events`, {
     method: 'POST',
     headers: {
@@ -167,7 +173,7 @@ export async function createCalendarEvent(args: {
       isAllDay:  true,
       start:     { dateTime: `${ymd}T00:00:00`,    timeZone: tz },
       end:       { dateTime: `${endYmd}T00:00:00`, timeZone: tz },
-      attendees: [{ emailAddress: { address: bareAddress(attendee) }, type: 'required' }],
+      attendees,
       reminderMinutesBeforeStart: 1440,
       transactionId: `ees-placement-${args.invoiceId}`,
     }),
