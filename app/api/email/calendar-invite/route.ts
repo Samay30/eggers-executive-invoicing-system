@@ -50,7 +50,7 @@ export async function POST(request: NextRequest) {
 
   const attendee = getCalendarInviteRecipient();
   const cc = (body.cc || []).filter(Boolean).filter((a) => a.toLowerCase() !== attendee.toLowerCase());
-  const { ics, summary, description, startDateCompact } = buildStartDateInviteICS(body, attendee);
+  const { ics, summary, description } = buildStartDateInviteICS(body, attendee, body.htmlDetails);
 
   // Subject: prefer the invoice subject, fall back to the event summary
   const subject = body.subject && body.subject.trim() ? body.subject.trim() : summary;

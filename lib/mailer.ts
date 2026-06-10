@@ -222,7 +222,7 @@ async function sendViaGraph(args: SendArgs & {
     message.attachments = [{
       '@odata.type': '#microsoft.graph.fileAttachment',
       name: 'invite.ics',
-      contentType: 'text/calendar; method=REQUEST; charset=UTF-8',
+      contentType: 'text/calendar; method=PUBLISH; charset=UTF-8',
       contentBytes: Buffer.from(args.icsContent, 'utf-8').toString('base64'),
     }];
   }
@@ -271,7 +271,45 @@ function icsEscape(s: string): string {
     .replace(/\r?\n/g, '\\n');
 }
 
-export function buildStartDateInviteICS(input: CalendarInviteInput, attendeeEmail: string): {
+// RFC 5545 line folding: no content line may exceed 75 octets. Long lines
+// are split with CRLF + a single leading space. Unfolded long lines are a
+// common cause of "couldn't import calendar".
+function icsFold(line: string): string {
+  if (line.length <= 73) return line;
+  const out: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    out.push((i === 0 ? '' : ' ') + line.slice(i, i + 73));
+    i += 73;
+  }
+  return out.join('\r\n');
+}
+
+// Strip HTML to readable plain text for the DESCRIPTION field.
+function htmlToText(html: string): string {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<\/(p|div|tr|h[1-6]|li)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/td>/gi, '  ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#36;/g, '$')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .split('\n').map((l) => l.trim()).join('\n')
+    .trim();
+}
+
+export function buildStartDateInviteICS(
+  input: CalendarInviteInput,
+  attendeeEmail: string,
+  htmlDetails?: string,
+): {
   ics: string;
   summary: string;
   description: string;
@@ -293,15 +331,16 @@ export function buildStartDateInviteICS(input: CalendarInviteInput, attendeeEmai
   );
   const endDate = `${endDateObj.getFullYear()}${String(endDateObj.getMonth() + 1).padStart(2, '0')}${String(endDateObj.getDate()).padStart(2, '0')}`;
   const now     = toICSTimestamp(new Date());
-  // Stable UID per invoice — re-approving updates the same event instead
-  // of creating duplicates on the calendar.
   const uid     = `ees-placement-${input.invoiceId}@eggersesearch.com`;
 
   const candidate = input.candidateFullName || 'Candidate';
   const bank      = input.institutionName   || 'Bank';
   const amountStr = input.invoiceAmount > 0 ? `$${Math.round(input.invoiceAmount).toLocaleString()}` : '';
   const summary   = `EES Placement: ${candidate} @ ${bank}`;
-  const descLines = [
+
+  // Full details inside the calendar entry: prefer the complete invoice
+  // (converted to text), fall back to the short summary.
+  const shortLines = [
     `Candidate: ${candidate}`,
     `New Position: ${input.newPosition || ''}`,
     `Institution: ${bank}`,
@@ -309,16 +348,20 @@ export function buildStartDateInviteICS(input: CalendarInviteInput, attendeeEmai
     amountStr ? `Invoice Amount: ${amountStr}` : '',
     `Approved by: ${input.approvedBy || 'Adrian'}`,
   ].filter(Boolean);
-  const description = descLines.join('\n');
+  const fullText = htmlDetails && htmlDetails.trim()
+    ? htmlToText(htmlDetails)
+    : shortLines.join('\n');
+  const description = fullText;
 
-  const organizerEmail = bareAddress(getFromAddress());
-
-  const icsLines = [
+  // PUBLISH (not REQUEST): an importable calendar entry. REQUEST + self as
+  // organizer/attendee is what triggered "couldn't import". No ORGANIZER/
+  // ATTENDEE lines for the same reason.
+  const rawLines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//Eggers Executive Search//Invoice Portal//EN',
     'CALSCALE:GREGORIAN',
-    'METHOD:REQUEST',
+    'METHOD:PUBLISH',
     'BEGIN:VEVENT',
     `UID:${uid}`,
     'SEQUENCE:0',
@@ -327,8 +370,12 @@ export function buildStartDateInviteICS(input: CalendarInviteInput, attendeeEmai
     `DTEND;VALUE=DATE:${endDate}`,
     `SUMMARY:${icsEscape(summary)}`,
     `DESCRIPTION:${icsEscape(description)}`,
-    `ORGANIZER;CN=Eggers Invoicing:mailto:${organizerEmail}`,
-    `ATTENDEE;CN=${icsEscape(attendeeEmail)};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${attendeeEmail}`,
+  ];
+  // HTML description for rich rendering in Outlook (folded too)
+  if (htmlDetails && htmlDetails.trim()) {
+    rawLines.push(`X-ALT-DESC;FMTTYPE=text/html:${icsEscape(htmlDetails)}`);
+  }
+  rawLines.push(
     'STATUS:CONFIRMED',
     'TRANSP:TRANSPARENT',
     'BEGIN:VALARM',
@@ -338,10 +385,10 @@ export function buildStartDateInviteICS(input: CalendarInviteInput, attendeeEmai
     'END:VALARM',
     'END:VEVENT',
     'END:VCALENDAR',
-  ];
+  );
 
   return {
-    ics: icsLines.join('\r\n'),
+    ics: rawLines.map(icsFold).join('\r\n'),
     summary,
     description,
     startDateCompact: startDate,
