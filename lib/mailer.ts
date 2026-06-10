@@ -121,6 +121,65 @@ export async function sendMail(args: SendArgs): Promise<{ messageId: string; red
   return { messageId: info.messageId, redirectedTo };
 }
 
+// ── Microsoft Graph calendar event ───────────────────────────────────
+// Creates a real Outlook calendar event with the recipient as an
+// attendee. Graph then sends them a native meeting invitation that
+// lands on their calendar with Accept/Decline — no .ics attachment and
+// no "import to calendar" step (which is what was failing before).
+// The event body carries the full invoice details (HTML).
+export async function createCalendarEvent(args: {
+  attendee:   string;   // who the invite goes to (e.g. Jason)
+  subject:    string;
+  htmlBody:   string;   // full invoice details
+  startDate:  string;   // ISO YYYY-MM-DD (all-day)
+  invoiceId:  string;   // for idempotency
+}): Promise<{ ok: true; sentTo: string; redirectedTo?: string }> {
+  const sender = (process.env.GRAPH_MAIL_SENDER || bareAddress(getFromAddress())).trim();
+  if (!sender) throw new Error('GRAPH_MAIL_SENDER not set (mailbox UPN to create the event on).');
+
+  // Test-mode: redirect the attendee to the test recipient
+  let attendee = args.attendee;
+  let redirectedTo: string | undefined;
+  const testRecipient = (process.env.EMAIL_TEST_RECIPIENT || '').trim();
+  if (testRecipient) { attendee = testRecipient; redirectedTo = testRecipient; }
+
+  // All-day event: midnight-to-next-midnight in a fixed tz (Eggers = Central)
+  const tz = process.env.CALENDAR_TIMEZONE || 'Central Standard Time';
+  const ymd = /^\d{4}-\d{2}-\d{2}$/.test(args.startDate)
+    ? args.startDate
+    : new Date().toISOString().split('T')[0];
+  const next = new Date(`${ymd}T00:00:00Z`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  const endYmd = next.toISOString().split('T')[0];
+
+  const token = await getAccessToken();
+  const res = await fetch(`https://graph.microsoft.com/v1.0/users/${encodeURIComponent(sender)}/events`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      // Prevents duplicate events if the approve action is retried
+      'Idempotency-Key': `ees-placement-${args.invoiceId}`,
+    },
+    body: JSON.stringify({
+      subject:   args.subject,
+      body:      { contentType: 'HTML', content: args.htmlBody },
+      isAllDay:  true,
+      start:     { dateTime: `${ymd}T00:00:00`,    timeZone: tz },
+      end:       { dateTime: `${endYmd}T00:00:00`, timeZone: tz },
+      attendees: [{ emailAddress: { address: bareAddress(attendee) }, type: 'required' }],
+      reminderMinutesBeforeStart: 1440,
+      transactionId: `ees-placement-${args.invoiceId}`,
+    }),
+  });
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`Graph create event failed ${res.status}: ${detail.slice(0, 300)}`);
+  }
+  return { ok: true, sentTo: attendee, redirectedTo };
+}
+
 // ── Microsoft Graph sendMail ──────────────────────────────────────────
 async function sendViaGraph(args: SendArgs & {
   to: string; cc: string[]; subject: string; originalRecipients?: string;

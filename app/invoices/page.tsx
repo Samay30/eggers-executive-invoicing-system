@@ -86,7 +86,7 @@ interface LoxoPlacementSummary {
 // On approval, the server emails a meeting request (ICS, method=REQUEST)
 // to Jason's Outlook for the candidate's official start date.
 // See app/api/email/calendar-invite/route.ts.
-async function sendOutlookCalendarInvite(invoice: PlacementInvoice, invoiceAmount: number): Promise<void> {
+async function sendOutlookCalendarInvite(invoice: PlacementInvoice, invoiceAmount: number, htmlDetails: string): Promise<void> {
   const res = await fetch('/api/email/calendar-invite', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -99,6 +99,7 @@ async function sendOutlookCalendarInvite(invoice: PlacementInvoice, invoiceAmoun
       officialStartDate:  invoice.officialStartDate,
       approvedBy:         invoice.approvedBy || 'Adrian',
       invoiceAmount,
+      htmlDetails,
     }),
   });
   if (!res.ok) {
@@ -913,7 +914,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       // Outlook calendar invite for the candidate's start date — non-fatal
       // if it fails (the invoice email already went out).
       try {
-        await sendOutlookCalendarInvite(invoiceForSend, calAmount);
+        await sendOutlookCalendarInvite(invoiceForSend, calAmount, htmlContent);
       } catch (calErr: any) {
         console.warn('[calendar-invite] failed:', calErr?.message || calErr);
         showToast('Invoice sent, but calendar invite failed', 'error');

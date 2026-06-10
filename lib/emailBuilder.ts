@@ -4,7 +4,7 @@
 //
 // EMAIL ROUTING — INTERNAL ONLY:
 //   TO:  aaronr@eggersesearch.com  (Aaron Rider)
-//   CC:  jasone@eggersesearch.com  (Jason Eggers)
+//   CC:  adrianr@eggersesearch.com  (Adrian Rider)
 //   CC:  the recruiter(s) on the placement
 //   NO external emails — AP contact, hiring officials, bank contacts are NOT emailed
 
@@ -15,9 +15,12 @@ import {
 } from './types';
 
 // ── Internal recipients (always included) ───────────────────────────
+// TO: Aaron (Managing Partner). CC: Adrian + the recruiter(s) on the
+// placement. Jason is NOT on the invoice email — he receives the
+// start-date calendar invite (which carries the full invoice details).
 const TO_RECIPIENT  = { email: 'aaronr@eggersesearch.com',  name: 'Aaron Rider (Managing Partner)' };
 const CC_RECIPIENTS = [
-  { email: 'jasone@eggersesearch.com', name: 'Jason Eggers (Owner/President)' },
+  { email: 'adrianr@eggersesearch.com', name: 'Adrian Rider' },
 ];
 
 const INTERNAL_EMAILS = new Set([
@@ -125,7 +128,7 @@ export function buildSubject(inv: PlacementInvoice): string {
 
 // ── Recipient routing — INTERNAL ONLY ────────────────────────────────
 // TO:  Aaron
-// CC:  Jason + recruiter(s) from the placement
+// CC:  Adrian + recruiter(s) from the placement
 // No external emails (no AP contact, no hiring officials, no bank contacts)
 export function buildRecipientList(inv: PlacementInvoice): RecipientEntry[] {
   const entries: RecipientEntry[] = [];
@@ -138,7 +141,7 @@ export function buildRecipientList(inv: PlacementInvoice): RecipientEntry[] {
     removable: false,
   });
 
-  // CC — Jason (and any other fixed internal CCs)
+  // CC — Adrian (and any other fixed internal CCs)
   for (const r of CC_RECIPIENTS) {
     entries.push({ email: r.email, name: r.name, role: 'cc_default', removable: false });
   }
