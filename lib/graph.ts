@@ -319,7 +319,55 @@ export async function appendTrackerRow(
     throw new Error('Tracker not configured: set TRACKER_DRIVE_ID and TRACKER_FILE_ID.');
   }
 
-  const token  = await getAccessToken();
+  const token = await getAccessToken();
+  const table = process.env.TRACKER_TABLE;
+
+  // ── Preferred: write into a formatted table by NAME ──────────────
+  // Used when TRACKER_TABLE is set (e.g. "Table14" on MASTER PLACEMENTS).
+  // Reading the table's live columns and aligning by header makes the row
+  // always the right width, keeps it inside the table (consistent banding),
+  // and lets calculated columns (e.g. Year) auto-fill when we send null.
+  // When the table spans all the data, the new row lands at the true bottom.
+  if (table) {
+    const colsEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/columns?$select=name`;
+    const colsRes = await fetch(colsEndpoint, { headers: { Authorization: `Bearer ${token}` } });
+    if (!colsRes.ok) {
+      const err = await colsRes.text();
+      throw new Error(`Tracker table columns read failed (table "${table}"): ${colsRes.status} ${err}`);
+    }
+    const colsData = await colsRes.json();
+    const tHeaders: string[] = Array.isArray(colsData.value)
+      ? colsData.value.map((c: { name: string }) => c.name)
+      : [];
+
+    let rowValues: (string | number | boolean | null)[];
+    if (record) {
+      const lookup = new Map(
+        Object.entries(record).map(([k, v]) => [k.trim().toLowerCase(), v]),
+      );
+      rowValues = tHeaders.map((h) => {
+        const v = lookup.get(String(h).trim().toLowerCase());
+        return v === undefined || v === '' ? null : v;
+      });
+    } else {
+      rowValues = tHeaders.map((_, i) => (i < values.length ? values[i] : null));
+    }
+
+    const addEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/rows/add`;
+    const addRes = await fetch(addEndpoint, {
+      method:  'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ values: [rowValues] }),
+    });
+    if (!addRes.ok) {
+      const err = await addRes.text();
+      throw new Error(`Tracker table append failed (${rowValues.length} values to "${table}"): ${addRes.status} ${err}`);
+    }
+    const addData = await addRes.json();
+    return addData.address || `(row added to ${table} at index ${addData.index ?? '?'})`;
+  }
+
+  // ── Fallback: no table configured -> append to next free row ─────
   const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}`;
 
   // 1) Read the header row (row 1) so we can align values to the file's own

@@ -38,11 +38,19 @@ export interface TrackerColumn {
   value:  (inv: PlacementInvoice, commissions: RecruiterCommission[]) => string | number | null;
 }
 
-/** Year (number) derived from the official start date; falls back to current year. */
-function startYear(inv: PlacementInvoice): number {
-  const m = (inv.officialStartDate || '').match(/^(\d{4})-\d{2}-\d{2}$/);
-  if (m) return parseInt(m[1], 10);
-  return new Date().getFullYear();
+/** City portion of "City, State" (everything before the last comma). */
+function cityOf(inv: PlacementInvoice): string {
+  const loc = (inv.bankLocationMarket || inv.specificBranchLocation || '').trim();
+  if (!loc) return '';
+  const i = loc.lastIndexOf(',');
+  return (i === -1 ? loc : loc.slice(0, i)).trim();
+}
+
+/** State portion of "City, State" (everything after the last comma). */
+function stateOf(inv: PlacementInvoice): string {
+  const loc = (inv.bankLocationMarket || '').trim();
+  const i = loc.lastIndexOf(',');
+  return i === -1 ? '' : loc.slice(i + 1).trim();
 }
 
 /** Names of all recruiters on the placement, joined for the single cell. */
@@ -61,10 +69,10 @@ function invoiceAmount(inv: PlacementInvoice): number | '' {
 }
 
 export const TRACKER_COLUMNS: TrackerColumn[] = [
-  // A
-  { header: 'Year', value: (inv) => startYear(inv) },
+  // A - calculated column in the table; send null so Excel auto-fills =YEAR(Start Date)
+  { header: 'Year', value: () => null },
   // B - date the placement form was processed/approved
-  { header: 'Candidate Placement Form Received',
+  { header: 'Placement Form',
     value: (inv) => formatDate((inv.approvedAt || inv.uploadedAt || new Date().toISOString()).split('T')[0]) },
   // C - invoice goes out on approval, so use the approval date
   { header: 'Invoice Sent Date',
@@ -102,8 +110,10 @@ export const TRACKER_COLUMNS: TrackerColumn[] = [
       ? Math.round((inv.contingent.contractFeePercent / 100) * 10000) / 10000 : '' },
   // Q - no third-party fee field on the form; left blank
   { header: 'Additional 3rd Party Fee %', value: () => '' },
-  // R
-  { header: 'Location', value: (inv) => inv.bankLocationMarket || inv.specificBranchLocation || '' },
+  // R - city portion of the market/location
+  { header: 'City', value: (inv) => cityOf(inv) },
+  // S - state portion of the market/location
+  { header: 'State', value: (inv) => stateOf(inv) },
 ];
 
 /**
