@@ -305,7 +305,10 @@ export async function writeLogFile(entries: unknown[]): Promise<void> {
  *
  * Returns the newly-written row range (e.g. "A42:K42") on success.
  */
-export async function appendTrackerRow(values: (string | number | boolean | null)[]): Promise<string> {
+export async function appendTrackerRow(
+  values: (string | number | boolean | null)[],
+  record?: Record<string, string | number | boolean | null>,
+): Promise<string> {
   const driveId = process.env.TRACKER_DRIVE_ID;
   const fileId  = process.env.TRACKER_FILE_ID;
   const sheet   = process.env.TRACKER_SHEET || 'Master Invoice Tracker';
@@ -318,11 +321,39 @@ export async function appendTrackerRow(values: (string | number | boolean | null
   const token = await getAccessToken();
 
   // ── Strategy A: formatted table -> use the Tables API ────────────
-  // Preferred: tables auto-extend formatting and named ranges. Note the
-  // rows/add API appends values by POSITION (left to right), so the
-  // values array must match the table's column order. Set TRACKER_TABLE
-  // to "Table1" for the Master Invoice Tracker.
+  // Preferred: tables auto-extend formatting and named ranges.
+  //
+  // The rows/add API writes by POSITION, and the values array MUST be
+  // exactly as wide as the table or Graph returns a 400 ("number of rows
+  // or columns ... doesn't match the dimensions of the range"). To make
+  // that impossible, when a `record` (header -> value) is supplied we
+  // read the table's live columns and build the row in the file's own
+  // column order, padding any unmatched column with null. This tolerates
+  // column reordering, extra columns, and code/file drift.
   if (table) {
+    let rowValues = values;
+
+    if (record) {
+      const colsEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/columns?$select=name`;
+      const colsRes = await fetch(colsEndpoint, { headers: { Authorization: `Bearer ${token}` } });
+      if (!colsRes.ok) {
+        const err = await colsRes.text();
+        throw new Error(`Tracker columns read failed: ${colsRes.status} ${err}`);
+      }
+      const colsData = await colsRes.json();
+      const headers: string[] = Array.isArray(colsData.value)
+        ? colsData.value.map((c: { name: string }) => c.name)
+        : [];
+
+      const lookup = new Map(
+        Object.entries(record).map(([k, v]) => [k.trim().toLowerCase(), v]),
+      );
+      rowValues = headers.map((h) => {
+        const v = lookup.get(String(h).trim().toLowerCase());
+        return v === undefined || v === '' ? null : v;
+      });
+    }
+
     const endpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/rows/add`;
     const res = await fetch(endpoint, {
       method:  'POST',
@@ -330,11 +361,11 @@ export async function appendTrackerRow(values: (string | number | boolean | null
         Authorization:  `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ values: [values] }),
+      body: JSON.stringify({ values: [rowValues] }),
     });
     if (!res.ok) {
       const err = await res.text();
-      throw new Error(`Tracker table append failed: ${res.status} ${err}`);
+      throw new Error(`Tracker table append failed (${rowValues.length} values sent): ${res.status} ${err}`);
     }
     const data = await res.json();
     // Tables API returns an `index` and a range like A42:K42 via `address`

@@ -6,7 +6,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
 import { appendTrackerRow } from '@/lib/graph';
-import { buildTrackerRow, summariseTrackerRow } from '@/lib/tracker';
+import { buildTrackerRow, buildTrackerRecord, summariseTrackerRow } from '@/lib/tracker';
 import { PlacementInvoice, RecruiterCommission } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -46,10 +46,11 @@ export async function POST(request: NextRequest) {
   }
 
   const values  = buildTrackerRow(invoice, commissions);
+  const record  = buildTrackerRecord(invoice, commissions);
   const summary = summariseTrackerRow(invoice);
 
   try {
-    const range = await appendTrackerRow(values);
+    const range = await appendTrackerRow(values, record);
     return NextResponse.json({ ok: true, range, summary });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';

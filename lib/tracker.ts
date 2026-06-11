@@ -122,6 +122,24 @@ export function buildTrackerRow(
   });
 }
 
+/**
+ * Build a header -> value record (keys are the tracker column headers).
+ * Passed to appendTrackerRow so the row can be aligned to the live table's
+ * actual columns by name, which removes any dependence on column count or
+ * order matching between this code and the file.
+ */
+export function buildTrackerRecord(
+  invoice: PlacementInvoice,
+  commissions: RecruiterCommission[] = []
+): Record<string, string | number | null> {
+  const out: Record<string, string | number | null> = {};
+  for (const col of TRACKER_COLUMNS) {
+    const v = col.value(invoice, commissions);
+    out[col.header] = v === '' || v === undefined ? null : v;
+  }
+  return out;
+}
+
 /** Human-readable summary of what was written, for logging and confirmation. */
 export function summariseTrackerRow(invoice: PlacementInvoice): string {
   const candidate = invoice.candidateFullName || '(no candidate name)';
