@@ -292,10 +292,12 @@ export async function writeLogFile(entries: unknown[]): Promise<void> {
 //                       (may be the same as ONEDRIVE_DRIVE_ID, or different
 //                        if the tracker is in a personal OneDrive)
 //   TRACKER_FILE_ID   — item ID of the Master Placements and Invoice Tracker.xlsx
-//   TRACKER_SHEET     — sheet name to append to (default: "Sheet1")
-//   TRACKER_TABLE     — OPTIONAL formatted-table name; if set, we use the
-//                       Tables API (cleaner — auto-extends formulas etc).
-//                       If unset, we fall back to writing the next free row.
+//   TRACKER_SHEET     — sheet name to append to (default: "Master Invoice Tracker")
+//
+// The row is written at the next free row after the sheet's used range, and
+// values are aligned to the header row by NAME (so partial data is fine and
+// column order does not have to match the code). TRACKER_TABLE is no longer
+// used and can be removed from the environment.
 
 /**
  * Append a row of cell values to the tracker workbook.
@@ -312,111 +314,79 @@ export async function appendTrackerRow(
   const driveId = process.env.TRACKER_DRIVE_ID;
   const fileId  = process.env.TRACKER_FILE_ID;
   const sheet   = process.env.TRACKER_SHEET || 'Master Invoice Tracker';
-  const table   = process.env.TRACKER_TABLE;
 
   if (!driveId || !fileId) {
     throw new Error('Tracker not configured: set TRACKER_DRIVE_ID and TRACKER_FILE_ID.');
   }
 
-  const token = await getAccessToken();
+  const token  = await getAccessToken();
+  const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}`;
 
-  // ── Strategy A: formatted table -> use the Tables API ────────────
-  // Preferred: tables auto-extend formatting and named ranges.
-  //
-  // The rows/add API writes by POSITION, and the values array MUST be
-  // exactly as wide as the table or Graph returns a 400 ("number of rows
-  // or columns ... doesn't match the dimensions of the range"). To make
-  // that impossible, when a `record` (header -> value) is supplied we
-  // read the table's live columns and build the row in the file's own
-  // column order, padding any unmatched column with null. This tolerates
-  // column reordering, extra columns, and code/file drift.
-  if (table) {
-    let rowValues = values;
-
-    if (record) {
-      const colsEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/columns?$select=name`;
-      const colsRes = await fetch(colsEndpoint, { headers: { Authorization: `Bearer ${token}` } });
-      if (!colsRes.ok) {
-        const err = await colsRes.text();
-        throw new Error(`Tracker columns read failed: ${colsRes.status} ${err}`);
-      }
-      const colsData = await colsRes.json();
-      const headers: string[] = Array.isArray(colsData.value)
-        ? colsData.value.map((c: { name: string }) => c.name)
-        : [];
-
-      const lookup = new Map(
-        Object.entries(record).map(([k, v]) => [k.trim().toLowerCase(), v]),
-      );
-      rowValues = headers.map((h) => {
-        const v = lookup.get(String(h).trim().toLowerCase());
-        return v === undefined || v === '' ? null : v;
-      });
-    }
-
-    const endpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/rows/add`;
-    const res = await fetch(endpoint, {
-      method:  'POST',
-      headers: {
-        Authorization:  `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ values: [rowValues] }),
-    });
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`Tracker table append failed (${rowValues.length} values sent): ${res.status} ${err}`);
-    }
-    const data = await res.json();
-    // Tables API returns an `index` and a range like A42:K42 via `address`
-    return data.address || `(row added at index ${data.index ?? '?'})`;
-  }
-
-  // ── Strategy B: no table, write to next free row on the sheet ────
-  // We need to know which row is the next blank one. Read the usedRange
-  // address, parse out the last row, then write to row+1.
-  const usedRangeEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}/usedRange(valuesOnly=true)?$select=address,rowCount`;
-  const usedRangeRes = await fetch(usedRangeEndpoint, {
+  // 1) Read the header row (row 1) so we can align values to the file's own
+  //    column names. This makes the write tolerant of column order, missing
+  //    fields, and code/file drift -- we only fill columns that exist.
+  const headerRes = await fetch(`${wsBase}/range(address='A1:AZ1')`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!usedRangeRes.ok) {
-    const err = await usedRangeRes.text();
-    throw new Error(`Tracker usedRange read failed: ${usedRangeRes.status} ${err}`);
+  if (!headerRes.ok) {
+    const err = await headerRes.text();
+    throw new Error(`Tracker header read failed (sheet "${sheet}"): ${headerRes.status} ${err}`);
   }
-  const usedRange = await usedRangeRes.json();
-
-  // address looks like "Sheet1!A1:K42" — extract the trailing row number
-  let nextRow = 2;
-  if (typeof usedRange.address === 'string') {
-    const match = usedRange.address.match(/[A-Z]+(\d+)\s*$/);
-    if (match) nextRow = parseInt(match[1], 10) + 1;
-  }
-  if (typeof usedRange.rowCount === 'number') {
-    nextRow = Math.max(nextRow, usedRange.rowCount + 1);
+  const headerData = await headerRes.json();
+  const rawHeaders: unknown[] = (headerData.values && headerData.values[0]) || [];
+  const headers = rawHeaders.map((h) => (h == null ? '' : String(h)));
+  while (headers.length && headers[headers.length - 1].trim() === '') headers.pop();
+  if (headers.length === 0) {
+    throw new Error(`Tracker header row is empty on sheet "${sheet}".`);
   }
 
-  // Build the target range, e.g. "A42:K42" for 11 columns starting at A
-  const colCount   = values.length;
-  const startCol   = 'A';
-  const endCol     = columnLetter(colCount);
-  const targetRange = `${startCol}${nextRow}:${endCol}${nextRow}`;
+  // 2) Find the next free row from the used range (true bottom of the sheet,
+  //    regardless of where any formatted table ends).
+  const usedRes = await fetch(`${wsBase}/usedRange(valuesOnly=true)?$select=address,rowCount`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!usedRes.ok) {
+    const err = await usedRes.text();
+    throw new Error(`Tracker usedRange read failed: ${usedRes.status} ${err}`);
+  }
+  const used = await usedRes.json();
+  let lastRow = 1;
+  if (typeof used.address === 'string') {
+    const m = used.address.match(/(\d+)\s*$/);
+    if (m) lastRow = parseInt(m[1], 10);
+  }
+  if (typeof used.rowCount === 'number') lastRow = Math.max(lastRow, used.rowCount);
+  const nextRow = lastRow + 1;
 
-  const writeEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}/range(address='${targetRange}')`;
-  const writeRes = await fetch(writeEndpoint, {
+  // 3) Build the row in the header's column order. Available fields fill in,
+  //    everything else is left blank (null).
+  let rowValues: (string | number | boolean | null)[];
+  if (record) {
+    const lookup = new Map(
+      Object.entries(record).map(([k, v]) => [k.trim().toLowerCase(), v]),
+    );
+    rowValues = headers.map((h) => {
+      const v = lookup.get(h.trim().toLowerCase());
+      return v === undefined || v === '' ? null : v;
+    });
+  } else {
+    rowValues = headers.map((_, i) => (i < values.length ? values[i] : null));
+  }
+
+  // 4) Write the single row at the next free row.
+  const endCol = columnLetter(headers.length);
+  const target = `A${nextRow}:${endCol}${nextRow}`;
+  const writeRes = await fetch(`${wsBase}/range(address='${target}')`, {
     method:  'PATCH',
-    headers: {
-      Authorization:  `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ values: [values] }),
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ values: [rowValues] }),
   });
   if (!writeRes.ok) {
     const err = await writeRes.text();
-    throw new Error(`Tracker row write failed: ${writeRes.status} ${err}`);
+    throw new Error(`Tracker row write failed (${rowValues.length} values to ${target}): ${writeRes.status} ${err}`);
   }
-  return targetRange;
+  return `${sheet}!${target}`;
 }
-
 /** Convert a 1-based column number to its Excel letter (1→A, 27→AA, etc.). */
 function columnLetter(n: number): string {
   let s = '';
