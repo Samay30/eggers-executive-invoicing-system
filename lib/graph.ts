@@ -308,7 +308,7 @@ export async function writeLogFile(entries: unknown[]): Promise<void> {
 export async function appendTrackerRow(values: (string | number | boolean | null)[]): Promise<string> {
   const driveId = process.env.TRACKER_DRIVE_ID;
   const fileId  = process.env.TRACKER_FILE_ID;
-  const sheet   = process.env.TRACKER_SHEET || 'Sheet1';
+  const sheet   = process.env.TRACKER_SHEET || 'Master Invoice Tracker';
   const table   = process.env.TRACKER_TABLE;
 
   if (!driveId || !fileId) {
@@ -317,9 +317,11 @@ export async function appendTrackerRow(values: (string | number | boolean | null
 
   const token = await getAccessToken();
 
-  // ── Strategy A: formatted table → use the Tables API ─────────────
-  // This is preferred because tables auto-extend formulas, formatting,
-  // and named-range references.
+  // ── Strategy A: formatted table -> use the Tables API ────────────
+  // Preferred: tables auto-extend formatting and named ranges. Note the
+  // rows/add API appends values by POSITION (left to right), so the
+  // values array must match the table's column order. Set TRACKER_TABLE
+  // to "Table1" for the Master Invoice Tracker.
   if (table) {
     const endpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/rows/add`;
     const res = await fetch(endpoint, {

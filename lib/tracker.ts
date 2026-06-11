@@ -1,87 +1,115 @@
 // lib/tracker.ts
 // Builds the row of values appended to the Master Placements and Invoice Tracker
-// when Adrian approves an invoice.
+// when an invoice is approved.
 //
-// === IMPORTANT: ADJUST THIS MAPPING TO MATCH YOUR ACTUAL TRACKER ===
+// This mapping matches the LIVE file: sheet "Master Invoice Tracker",
+// formatted Excel table "Table1", 18 columns (A:R) in this exact order:
 //
-// The order of entries in TRACKER_COLUMNS is the LEFT-TO-RIGHT order
-// the row will be written in. Edit this list so it matches the column
-// order of your Master Placements and Invoice Tracker.xlsx.
+//   A  Year
+//   B  Candidate Placement Form Received
+//   C  Invoice Sent Date
+//   D  Start Date
+//   E  Candidate Name
+//   F  Bank Info
+//   G  Pending/Received
+//   H  Invoice Amount
+//   I  Position Title
+//   J  Candidate Recruiter
+//   K  Client Recruiter
+//   L  Recruiter Payment
+//   M  Base
+//   N  Bonus
+//   O  Total Billable Comp
+//   P  Fee %
+//   Q  Additional 3rd Party Fee %
+//   R  Location
 //
-// If your tracker uses a formatted Excel TABLE (not just a sheet), set
-// TRACKER_TABLE in your env vars to the table's name — then the columns
-// will be matched by NAME not by position, and the order below doesn't
-// have to be exact.
+// IMPORTANT: the Microsoft Graph table rows/add API appends values by
+// POSITION, left to right. The order of TRACKER_COLUMNS below must stay
+// identical to the column order in the workbook, or values land in the
+// wrong cells. Set TRACKER_TABLE=Table1 so writes go through the Tables
+// API (auto-extends formatting and stays anchored to the table).
 
 import { PlacementInvoice, RecruiterCommission } from './types';
-import { formatCurrency, formatDate, formatPercent } from './emailBuilder';
+import { formatCurrency, formatDate } from './emailBuilder';
 
-/**
- * One entry per tracker column, in the order they appear in the sheet.
- * The `value` function receives the approved invoice plus the optional
- * commissions array, and returns the cell value (string, number, or null).
- */
 export interface TrackerColumn {
   header: string;
   value:  (inv: PlacementInvoice, commissions: RecruiterCommission[]) => string | number | null;
 }
 
-/** Helper: look up a recruiter's commission percent from the parallel array. */
-function commissionFor(name: string, commissions: RecruiterCommission[]): number | '' {
-  if (!name) return '';
-  const found = commissions.find(
-    (c) => c.recruiterName.trim().toLowerCase() === name.trim().toLowerCase()
-  );
-  return found ? found.commissionPercent : '';
+/** Year (number) derived from the official start date; falls back to current year. */
+function startYear(inv: PlacementInvoice): number {
+  const m = (inv.officialStartDate || '').match(/^(\d{4})-\d{2}-\d{2}$/);
+  if (m) return parseInt(m[1], 10);
+  return new Date().getFullYear();
+}
+
+/** Names of all recruiters on the placement, joined for the single cell. */
+function recruiterNames(inv: PlacementInvoice): string {
+  return (inv.recruiters || [])
+    .map((r) => (r?.name || '').trim())
+    .filter(Boolean)
+    .join(' / ');
+}
+
+/** Invoice amount for whichever contract type applies. */
+function invoiceAmount(inv: PlacementInvoice): number | '' {
+  if (inv.contractType === 'contingent') return inv.contingent.invoiceAmount;
+  if (inv.contractType === 'retained')   return inv.retained.invoiceAmount;
+  return '';
 }
 
 export const TRACKER_COLUMNS: TrackerColumn[] = [
-  { header: 'Approved Date',         value: (inv) => inv.approvedAt ? formatDate(inv.approvedAt.split('T')[0]) : formatDate(new Date().toISOString().split('T')[0]) },
-  { header: 'Candidate Name',        value: (inv) => inv.candidateFullName || '' },
-  { header: 'Previous Institution',  value: (inv) => inv.previousInstitution || '' },
-  { header: 'Previous Position',     value: (inv) => inv.previousPosition || '' },
-  { header: 'New Institution (Bank)',value: (inv) => inv.institutionName || '' },
-  { header: 'New Position',          value: (inv) => inv.newPosition || '' },
-  { header: 'Location / Market',     value: (inv) => inv.bankLocationMarket || '' },
-  { header: 'Branch / Office',       value: (inv) => inv.specificBranchLocation || '' },
-  { header: 'Out of Building Date',  value: (inv) => formatDate(inv.outOfBuildingDate) },
-  { header: 'Official Start Date',   value: (inv) => formatDate(inv.officialStartDate) },
-  { header: 'Recruiter 1',           value: (inv) => inv.recruiters[0]?.name || '' },
-  { header: 'Recruiter 1 Commission %', value: (inv, comms) => commissionFor(inv.recruiters[0]?.name || '', comms) },
-  { header: 'Recruiter 2',           value: (inv) => inv.recruiters[1]?.name || '' },
-  { header: 'Recruiter 2 Commission %', value: (inv, comms) => commissionFor(inv.recruiters[1]?.name || '', comms) },
-  { header: 'Recruiter 3',           value: (inv) => inv.recruiters[2]?.name || '' },
-  { header: 'Recruiter 3 Commission %', value: (inv, comms) => commissionFor(inv.recruiters[2]?.name || '', comms) },
-  { header: 'Contract Type',         value: (inv) => inv.contractType === 'contingent' ? 'Contingent' : inv.contractType === 'retained' ? 'Retained' : '' },
-  { header: 'Fee Basis',             value: (inv) => {
-    if (inv.contractType !== 'contingent') return '';
-    if (inv.contingent.feeBasis === 'base_plus_bonus') return 'Base + Year 1 Bonus';
-    if (inv.contingent.feeBasis === 'base_only')       return 'Base Salary Only';
-    return '';
-  } },
-  { header: 'Contract Fee %',        value: (inv) => inv.contractType === 'contingent' ? formatPercent(inv.contingent.contractFeePercent) : '' },
-  { header: 'Base Salary',           value: (inv) => inv.contractType === 'contingent' ? inv.contingent.baseSalary : '' },
-  { header: 'Year 1 Bonus',          value: (inv) => inv.contractType === 'contingent' && inv.contingent.feeBasis === 'base_plus_bonus' ? inv.contingent.year1Bonus : '' },
-  { header: 'Total Compensation',    value: (inv) => inv.contractType === 'contingent' ? inv.contingent.totalCompensation : '' },
-  { header: 'Total Retained Fee',    value: (inv) => inv.contractType === 'retained' ? inv.retained.totalRetainedFee : '' },
-  { header: 'This Payment #',        value: (inv) => inv.contractType === 'retained' && inv.retained.thisInvoicePayment ? `Payment ${inv.retained.thisInvoicePayment}` : '' },
-  { header: 'Invoice Amount',        value: (inv) => {
-    if (inv.contractType === 'contingent') return inv.contingent.invoiceAmount;
-    if (inv.contractType === 'retained')   return inv.retained.invoiceAmount;
-    return '';
-  } },
-  { header: 'AP Contact Name',       value: (inv) => inv.apContact.name || '' },
-  { header: 'AP Contact Email',      value: (inv) => inv.apContact.email || '' },
-  { header: 'Approved By',           value: (inv) => inv.approvedBy || '' },
-  { header: 'Source File',           value: (inv) => inv.fileName || '' },
-  { header: 'Notes',                 value: (inv) => inv.notes || '' },
+  // A
+  { header: 'Year', value: (inv) => startYear(inv) },
+  // B - date the placement form was processed/approved
+  { header: 'Candidate Placement Form Received',
+    value: (inv) => formatDate((inv.approvedAt || inv.uploadedAt || new Date().toISOString()).split('T')[0]) },
+  // C - invoice goes out on approval, so use the approval date
+  { header: 'Invoice Sent Date',
+    value: (inv) => formatDate((inv.approvedAt || new Date().toISOString()).split('T')[0]) },
+  // D
+  { header: 'Start Date', value: (inv) => formatDate(inv.officialStartDate) },
+  // E
+  { header: 'Candidate Name', value: (inv) => inv.candidateFullName || '' },
+  // F
+  { header: 'Bank Info', value: (inv) => inv.institutionName || '' },
+  // G - freshly approved invoices are sent and awaiting payment
+  { header: 'Pending/Received', value: () => 'Sent and Pending' },
+  // H
+  { header: 'Invoice Amount', value: (inv) => invoiceAmount(inv) },
+  // I
+  { header: 'Position Title', value: (inv) => inv.newPosition || '' },
+  // J
+  { header: 'Candidate Recruiter', value: (inv) => recruiterNames(inv) },
+  // K - no client-recruiter field on the form; left blank
+  { header: 'Client Recruiter', value: () => '' },
+  // L - commission not paid out at placement time
+  { header: 'Recruiter Payment', value: () => 'Not Paid' },
+  // M
+  { header: 'Base', value: (inv) => inv.contractType === 'contingent' ? inv.contingent.baseSalary : '' },
+  // N
+  { header: 'Bonus',
+    value: (inv) => inv.contractType === 'contingent' && inv.contingent.feeBasis === 'base_plus_bonus'
+      ? inv.contingent.year1Bonus : '' },
+  // O
+  { header: 'Total Billable Comp',
+    value: (inv) => inv.contractType === 'contingent' ? inv.contingent.totalCompensation : '' },
+  // P - stored as a fraction (0.25) to match the column's percent format
+  { header: 'Fee %',
+    value: (inv) => inv.contractType === 'contingent'
+      ? Math.round((inv.contingent.contractFeePercent / 100) * 10000) / 10000 : '' },
+  // Q - no third-party fee field on the form; left blank
+  { header: 'Additional 3rd Party Fee %', value: () => '' },
+  // R
+  { header: 'Location', value: (inv) => inv.bankLocationMarket || inv.specificBranchLocation || '' },
 ];
 
 /**
- * Build the array of cell values to write, in column order.
- * Returns currency amounts as raw numbers so Excel formats them correctly,
- * not as pre-formatted strings. Empty strings become null for proper
- * "blank cell" semantics.
+ * Build the array of cell values to write, in column order (A..R).
+ * Currency/comp amounts stay raw numbers so Excel formats them. Empty
+ * strings become null for proper blank-cell semantics.
  */
 export function buildTrackerRow(
   invoice: PlacementInvoice,
@@ -94,10 +122,7 @@ export function buildTrackerRow(
   });
 }
 
-/**
- * Human-readable summary of what would be written, useful for logging
- * and for showing the user a confirmation of what got appended.
- */
+/** Human-readable summary of what was written, for logging and confirmation. */
 export function summariseTrackerRow(invoice: PlacementInvoice): string {
   const candidate = invoice.candidateFullName || '(no candidate name)';
   const bank      = invoice.institutionName    || '(no bank)';
@@ -106,5 +131,5 @@ export function summariseTrackerRow(invoice: PlacementInvoice): string {
     : invoice.contractType === 'retained'
       ? invoice.retained.invoiceAmount
       : 0;
-  return `${candidate} → ${bank} (${formatCurrency(amount)})`;
+  return `${candidate} -> ${bank} (${formatCurrency(amount)})`;
 }
