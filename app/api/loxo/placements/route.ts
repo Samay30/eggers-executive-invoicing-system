@@ -92,12 +92,18 @@ export async function GET(request: NextRequest) {
       return t >= sinceMs && t <= maxMs;
     });
 
-    // ── Verify each candidate is CURRENTLY hired on that job ────────
-    // A placement record outlives accidental stage moves (e.g. someone
-    // briefly moved to Hired, then back to Rejected) — without this
-    // check, those wrong candidates show up as placed. Only placements
-    // POSITIVELY identified as not-hired are excluded; if the stage
-    // can't be determined the placement stays visible.
+    // ── Annotate each candidate with its CURRENT hired status ───────
+    // A placement record outlives accidental/ reverted stage moves (someone
+    // briefly moved to Hired then back to Rejected leaves the record behind).
+    // We DON'T drop those here anymore — dropping them is exactly why a
+    // freshly-made placement could fail to show up. Instead we tag every
+    // placement with hiredStatus so the UI can surface a "this candidate is
+    // no longer hired — the invoice may not be needed" notice and move it to
+    // Deleted, while brand-new placements appear instantly.
+    //
+    // Opt back into the old hide-on-not-hired behaviour with ?filterHired=1.
+    const filterHired = searchParams.get('filterHired') === '1';
+
     const checks = await Promise.all(
       filtered.map((p) =>
         checkPlacementHired({
@@ -107,22 +113,16 @@ export async function GET(request: NextRequest) {
         })
       )
     );
-    const excluded: { id: number; name: string; detail: string }[] = [];
-    const verified = filtered.filter((p, i) => {
-      const check = checks[i];
-      if (check.verdict === 'not_hired') {
-        const name = p.person?.full_name ?? p.person?.name ?? '?';
-        console.log(`[loxo/placements] excluding placement ${p.id} (${name}): not currently hired — ${check.detail}`);
-        excluded.push({ id: p.id, name, detail: check.detail });
-        return false;
-      }
-      if (check.verdict === 'unknown') {
-        console.log(`[loxo/placements] placement ${p.id}: stage unknown (${check.detail}) — keeping`);
-      }
-      return true;
-    });
 
-    const placements = verified.map((p) => ({
+    const annotated = filtered.map((p, i) => ({ p, check: checks[i] }));
+    const notHiredCount = annotated.filter((a) => a.check.verdict === 'not_hired').length;
+
+    // When filterHired is on, drop not-hired placements (legacy behaviour).
+    const kept = filterHired
+      ? annotated.filter((a) => a.check.verdict !== 'not_hired')
+      : annotated;
+
+    const placements = kept.map(({ p, check }) => ({
       id:               p.id,
       jobId:            p.job_id    ?? p.job?.id,
       personId:         p.person_id ?? p.person?.id,
@@ -133,6 +133,9 @@ export async function GET(request: NextRequest) {
       salary:           p.salary ?? 0,
       status:           p.status ?? '',
       createdAt:        p.created_at ?? '',
+      // 'hired' | 'not_hired' | 'unknown' — drives the UI removal notice
+      hiredStatus:      check.verdict,
+      hiredDetail:      check.detail,
     }));
 
     // Newest first
@@ -144,9 +147,13 @@ export async function GET(request: NextRequest) {
       ok:       true,
       placements,
       total:    placements.length,
-      hiddenCount: excluded.length,
-      // /api/loxo/placements?debug=1 → see exactly who was excluded and why
-      ...(searchParams.get('debug') ? { excluded } : {}),
+      // How many in this page are no longer hired (informational only —
+      // they're still returned above unless ?filterHired=1).
+      hiddenCount: notHiredCount,
+      // /api/loxo/placements?debug=1 → see the not-hired ones and why
+      ...(searchParams.get('debug')
+        ? { notHired: placements.filter((p) => p.hiredStatus === 'not_hired') }
+        : {}),
       // Don't hand back a cursor for an empty page — it makes the UI
       // show a useless "Load more" button forever.
       scrollId: rawList.length > 0 ? (raw.scroll_id ?? null) : null,

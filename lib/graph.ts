@@ -1,7 +1,9 @@
 // lib/graph.ts
-// Microsoft Graph API client for OneDrive integration.
-// Navigates to: Eggers Executive Search > Documents > EES Placements
-// and lists all files containing "Placement_Invoice" in the filename.
+// Microsoft Graph API client for OneDrive / SharePoint integration.
+// Pulls invoice workbooks from:
+//   Eggers Executive Search > Documents > EES Placements
+//     > New Placement Form Process > 2026 Placements
+// and appends approved rows to the Master Placements and Invoice Tracker.
 
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 
@@ -82,16 +84,21 @@ function buildDriveBaseEndpoint(): string {
 }
 
 /**
- * Folder containing per-submitter subfolders. On the SharePoint site this is
- *   Shared Documents / EES Placements / New Placement Form Process
+ * Folder we pull invoices from. On the SharePoint site this is now:
+ *   Shared Documents / EES Placements / New Placement Form Process / 2026 Placements
  * The path is appended after `:/` to the drive base.
  *
- * Override with ONEDRIVE_PLACEMENTS_PATH env var if your tenant has it elsewhere.
+ * The 2026 Placements folder may contain the invoice .xlsx files directly,
+ * OR a set of per-submitter subfolders that each hold the .xlsx files —
+ * listInvoiceFiles() handles both layouts.
+ *
+ * Override with ONEDRIVE_PLACEMENTS_PATH env var (e.g. point at the 2027
+ * folder next year) or pin the exact folder with ONEDRIVE_PLACEMENTS_FOLDER_ID.
  */
 function getPlacementsBasePath(): string {
   return (
     process.env.ONEDRIVE_PLACEMENTS_PATH ||
-    'EES Placements/New Placement Form Process'
+    'EES Placements/New Placement Form Process/2026 Placements'
   );
 }
 
@@ -117,58 +124,73 @@ async function graphGet(endpoint: string): Promise<GraphItem[]> {
   return Array.isArray(data.value) ? data.value : [];
 }
 
+const XLSX_SELECT = 'id,name,size,createdDateTime,lastModifiedDateTime,webUrl,file,folder';
+
+/** Pull every .xlsx/.xls file out of a Graph children listing. */
+function collectXlsx(
+  items: GraphItem[],
+  submitterFolder: string | undefined,
+  out: OneDriveFile[],
+): void {
+  for (const it of items) {
+    if (!it.file) continue;
+    const nameLower = it.name.toLowerCase();
+    if (!nameLower.endsWith('.xlsx') && !nameLower.endsWith('.xls')) continue;
+    out.push({
+      id:                   it.id,
+      name:                 it.name,
+      size:                 it.size || 0,
+      createdDateTime:      it.createdDateTime || '',
+      lastModifiedDateTime: it.lastModifiedDateTime || '',
+      webUrl:               it.webUrl || '',
+      submitterFolder,
+    });
+  }
+}
+
 /**
- * Lists every Excel file under each per-submitter subfolder of
- *   {placementsBasePath}/{submitter folder}/*.xlsx
+ * Lists every Excel invoice file inside the 2026 Placements folder.
  *
- * Returns a flat list, with each file tagged with its submitter folder name.
+ * The folder layout can be either of:
+ *   {2026 Placements}/*.xlsx                         (files sit directly here)
+ *   {2026 Placements}/{submitter}/*.xlsx             (per-submitter subfolders)
+ * Both are handled: files found at the top level are included as-is, and each
+ * subfolder is walked one level deep with its files tagged by folder name.
  *
- * Two strategies — we try the simpler one (folder ID) first; if that's not
- * configured, we walk by path from the site root.
+ * Returns a flat list. Resolution: ONEDRIVE_PLACEMENTS_FOLDER_ID (point it at
+ * the 2026 Placements folder) is tried first; otherwise we walk by path.
  */
 export async function listInvoiceFiles(): Promise<OneDriveFile[]> {
   const driveBase = buildDriveBaseEndpoint();
   const folderId  = process.env.ONEDRIVE_PLACEMENTS_FOLDER_ID;
 
-  // Step 1: list subfolders inside "New Placement Form Process"
-  const subfoldersEndpoint = folderId
-    ? `${driveBase}/items/${folderId}/children?$select=id,name,folder`
-    : `${driveBase}/root:/${encodeURI(getPlacementsBasePath())}:/children?$select=id,name,folder`;
+  // Step 1: list the contents of the 2026 Placements folder.
+  const rootEndpoint = folderId
+    ? `${driveBase}/items/${folderId}/children?$select=${XLSX_SELECT}`
+    : `${driveBase}/root:/${encodeURI(getPlacementsBasePath())}:/children?$select=${XLSX_SELECT}`;
 
-  let subfolders: GraphItem[];
+  let topLevel: GraphItem[];
   try {
-    subfolders = await graphGet(subfoldersEndpoint);
+    topLevel = await graphGet(rootEndpoint);
   } catch (err) {
     // Surface the underlying error message so the UI shows something useful
-    throw new Error(`Could not open the Placements folder. ${err instanceof Error ? err.message : err}`);
+    throw new Error(`Could not open the 2026 Placements folder. ${err instanceof Error ? err.message : err}`);
   }
 
-  const submitterFolders = subfolders.filter((i) => i.folder !== undefined);
-
-  // Step 2: list xlsx files in each submitter folder, tag with folder name
   const results: OneDriveFile[] = [];
-  for (const folder of submitterFolders) {
-    const childrenEndpoint = `${driveBase}/items/${folder.id}/children?$select=id,name,size,createdDateTime,lastModifiedDateTime,webUrl,file`;
-    let items: GraphItem[];
+
+  // Step 2a: any .xlsx files sitting directly in 2026 Placements.
+  collectXlsx(topLevel, undefined, results);
+
+  // Step 2b: walk one level into each subfolder (per-submitter layout).
+  const subfolders = topLevel.filter((i) => i.folder !== undefined);
+  for (const folder of subfolders) {
+    const childrenEndpoint = `${driveBase}/items/${folder.id}/children?$select=${XLSX_SELECT}`;
     try {
-      items = await graphGet(childrenEndpoint);
+      const items = await graphGet(childrenEndpoint);
+      collectXlsx(items, folder.name, results);
     } catch (err) {
       console.warn(`[listInvoiceFiles] could not list folder "${folder.name}":`, err);
-      continue;
-    }
-    for (const it of items) {
-      if (!it.file) continue;
-      const nameLower = it.name.toLowerCase();
-      if (!nameLower.endsWith('.xlsx') && !nameLower.endsWith('.xls')) continue;
-      results.push({
-        id:                   it.id,
-        name:                 it.name,
-        size:                 it.size || 0,
-        createdDateTime:      it.createdDateTime || '',
-        lastModifiedDateTime: it.lastModifiedDateTime || '',
-        webUrl:               it.webUrl || '',
-        submitterFolder:      folder.name,
-      });
     }
   }
 

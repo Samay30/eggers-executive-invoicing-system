@@ -85,6 +85,10 @@ interface LoxoPlacementSummary {
   salary:          number;
   status:          string;
   createdAt:       string;
+  // Current Loxo hired status. 'not_hired' = candidate was removed from the
+  // placement / pulled out of the Hired stage → the invoice may not be needed.
+  hiredStatus?:    'hired' | 'not_hired' | 'unknown';
+  hiredDetail?:    string;
 }
 
 // ── Calendar invite (Outlook) ─────────────────────────────────────────
@@ -358,8 +362,10 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   // Deleted items (soft-delete)
   const [deletedOneDrive, setDeletedOneDrive] = useState<DeletedOneDriveEntry[]>([]);
   const [deleteTarget, setDeleteTarget]       = useState<DeleteTarget | null>(null);
-  // Run the "was this placement removed in Loxo?" check once per page load
-  const verifiedLoxoRemovals = useRef(false);
+  // Placement ids already verified to still exist in Loxo this session, so
+  // the periodic re-check doesn't re-hit the verify endpoint for valid drafts
+  // that are simply older than the 30-day live window.
+  const verifiedExistingIds = useRef<Set<number>>(new Set());
 
   const [sending, setSending]       = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -515,60 +521,96 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     loadLog();
   }, [loadOneDriveFiles, loadLoxoDrafts, loadLoxoPlacements, loadLog]);
 
-  // ── Detect placements removed in Loxo ─────────────────────────────
-  // A draft can outlive its Loxo placement (e.g. the placement was created
-  // by accident and then deleted in Loxo). Without this check the system
-  // would keep treating the candidate as placed. Any non-deleted draft
-  // whose placement isn't in the live list is verified individually
-  // against Loxo (so the 30-day window / pagination can't cause false
-  // positives) — confirmed-removed ones are moved to the Deleted section.
-  useEffect(() => {
-    if (verifiedLoxoRemovals.current) return;
+  // ── Detect placements removed / no-longer-hired in Loxo ───────────
+  // Two signals, both meaning "this candidate is no longer placed, so the
+  // invoice probably doesn't need approving":
+  //   1. The live list now reports the placement as hiredStatus 'not_hired'
+  //      (candidate was pulled out of the Hired stage / off the pipeline).
+  //   2. A draft's placement is gone from Loxo entirely (404) — verified
+  //      individually so the 30-day window can't cause a false positive.
+  // Flagged drafts are soft-deleted (moved to the Deleted section) and the
+  // user is told the invoice may no longer be needed. Runs after every load
+  // and on a timer, so removals show up in near real time.
+  const syncLoxoRemovals = useCallback(async () => {
     if (loxoDraftsLoading || loxoPlacementsLoading) return;
-    if (loxoDrafts.length === 0) return;
     // If the live list failed to load entirely, don't guess.
     if (loxoPlacements.length === 0 && loxoPlacementsError) return;
 
-    const liveIds    = new Set(loxoPlacements.map((p) => p.id));
-    const candidates = loxoDrafts.filter((d) => !d.deleted && !liveIds.has(d.placementId));
-    verifiedLoxoRemovals.current = true;
-    if (candidates.length === 0) return;
+    const liveById = new Map(loxoPlacements.map((p) => [p.id, p]));
+    const reasons  = new Map<number, 'loxo_removed' | 'not_hired'>();
 
-    (async () => {
+    // (1) Live placements that came back explicitly not-hired.
+    for (const p of loxoPlacements) {
+      if (p.hiredStatus === 'not_hired') reasons.set(p.id, 'not_hired');
+    }
+
+    // (2) Active drafts whose placement isn't in the live list — verify the
+    //     ones we haven't already confirmed still exist.
+    const missing = loxoDrafts
+      .filter((d) => !d.deleted
+        && !liveById.has(d.placementId)
+        && !verifiedExistingIds.current.has(d.placementId))
+      .map((d) => d.placementId);
+
+    if (missing.length > 0) {
       try {
-        const ids = candidates.map((c) => c.placementId).join(',');
+        const ids = Array.from(new Set(missing)).join(',');
         const res = await fetch(`/api/loxo/verify?ids=${encodeURIComponent(ids)}`, { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = await res.json();
-        const removed:  number[] = Array.isArray(data.removed)  ? data.removed  : [];
-        const notHired: number[] = Array.isArray(data.notHired) ? data.notHired : [];
-        if (removed.length === 0 && notHired.length === 0) return;
-
-        const removedSet  = new Set(removed);
-        const notHiredSet = new Set(notHired);
-        const reasonFor = (pid: number): 'loxo_removed' | 'not_hired' =>
-          removedSet.has(pid) ? 'loxo_removed' : 'not_hired';
-        const flagged = (pid: number) => removedSet.has(pid) || notHiredSet.has(pid);
-        const now = new Date().toISOString();
-        // Persist the soft-delete to the OneDrive drafts store
-        for (const d of loxoDrafts) {
-          if (!d.deleted && flagged(d.placementId)) {
-            fetch('/api/loxo/drafts', {
-              method: 'PUT', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ id: d.id, updates: { deleted: true, deletedAt: now, deletedReason: reasonFor(d.placementId) } }),
-            }).catch(console.warn);
+        if (res.ok) {
+          const data = await res.json();
+          for (const id of (Array.isArray(data.removed)  ? data.removed  : [])) reasons.set(id, 'loxo_removed');
+          for (const id of (Array.isArray(data.notHired) ? data.notHired : [])) {
+            if (!reasons.has(id)) reasons.set(id, 'not_hired');
+          }
+          // Remember the still-valid ones so we don't re-verify them each poll.
+          for (const id of (Array.isArray(data.existing) ? data.existing : [])) {
+            verifiedExistingIds.current.add(id);
           }
         }
-        setLoxoDrafts((prev) => prev.map((d) =>
-          !d.deleted && flagged(d.placementId)
-            ? { ...d, deleted: true, deletedAt: now, deletedReason: reasonFor(d.placementId) }
-            : d
-        ));
-        const total = removed.length + notHired.length;
-        showToast(`${total} placement${total === 1 ? '' : 's'} no longer valid in Loxo — moved to Deleted`, 'success');
       } catch { /* verification is best-effort */ }
-    })();
+    }
+
+    if (reasons.size === 0) return;
+
+    // Soft-delete any active draft whose placement got flagged.
+    const toFlag = loxoDrafts.filter((d) => !d.deleted && reasons.has(d.placementId));
+    if (toFlag.length === 0) return;
+
+    const now = new Date().toISOString();
+    for (const d of toFlag) {
+      const reason = reasons.get(d.placementId)!;
+      fetch('/api/loxo/drafts', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: d.id, updates: { deleted: true, deletedAt: now, deletedReason: reason } }),
+      }).catch(console.warn);
+    }
+    setLoxoDrafts((prev) => prev.map((d) =>
+      !d.deleted && reasons.has(d.placementId)
+        ? { ...d, deleted: true, deletedAt: now, deletedReason: reasons.get(d.placementId)! }
+        : d
+    ));
+
+    const n = toFlag.length;
+    showToast(
+      `${n} placement${n === 1 ? '' : 's'} no longer hired in Loxo — moved to Deleted; ` +
+      `${n === 1 ? 'this invoice' : 'these invoices'} may not need approval`,
+      'success'
+    );
   }, [loxoDrafts, loxoPlacements, loxoDraftsLoading, loxoPlacementsLoading, loxoPlacementsError, showToast]);
+
+  // Run the removal sync after every placements/drafts refresh.
+  useEffect(() => { syncLoxoRemovals(); }, [syncLoxoRemovals]);
+
+  // Near-real-time: re-pull placements + drafts on a timer. Each refresh
+  // re-triggers syncLoxoRemovals through the effect above.
+  useEffect(() => {
+    const POLL_MS = 90_000;
+    const id = setInterval(() => {
+      loadLoxoPlacements(null);
+      loadLoxoDrafts();
+    }, POLL_MS);
+    return () => clearInterval(id);
+  }, [loadLoxoPlacements, loadLoxoDrafts]);
 
   const appendLogEntry = useCallback(async (entry: LogEntry) => {
     setLogEntries((prev) => [...prev, entry]);
@@ -1113,6 +1155,29 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         <aside className="border-l border-[var(--border)] bg-[var(--bg)] overflow-y-auto">
           {activeInvoice && email && (
             <>
+              {(() => {
+                const activePid = activeLoxoPlacementId
+                  ?? (activeLoxoId?.startsWith('loxo_') ? Number(activeLoxoId.slice(5)) : null);
+                const live  = activePid != null ? loxoPlacements.find((pl) => pl.id === activePid) : undefined;
+                const draft = activePid != null ? loxoDrafts.find((d) => d.placementId === activePid) : undefined;
+                const reason = live?.hiredStatus === 'not_hired' || draft?.deletedReason === 'not_hired'
+                  ? 'not_hired'
+                  : draft?.deletedReason === 'loxo_removed'
+                    ? 'loxo_removed'
+                    : null;
+                if (!reason) return null;
+                const why = reason === 'loxo_removed'
+                  ? 'This placement was removed in Loxo.'
+                  : 'This candidate is no longer in a hired stage in Loxo.';
+                return (
+                  <div className="m-3 mb-0 rounded-md border border-[var(--red)] bg-[#FEF2F2] px-3 py-2">
+                    <div className="text-[12px] font-semibold text-[var(--red)]">Invoice may not be needed</div>
+                    <div className="text-[11px] text-[var(--text)] mt-[2px] leading-relaxed">
+                      {why} You likely don&apos;t need to approve and send this invoice — confirm in Loxo before continuing.
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="p-4 border-b border-[var(--border)]">
                 <CompensationEditor
                   invoice={activeInvoice}
@@ -1255,6 +1320,9 @@ function SidebarPanel(p: SidebarPanelProps) {
   const unsentPlacements = p.loxoPlacements.filter((placement) => {
     const draft = p.draftsByPlacementId.get(placement.id);
     if (draft?.deleted) return false;
+    // Candidate pulled out of the placement in Loxo — drop from the active
+    // list (its draft, if any, is moved to Deleted by the removal sync).
+    if (placement.hiredStatus === 'not_hired') return false;
     return draft?.status !== 'approved';
   });
   const hasMore = p.loxoPage !== null;

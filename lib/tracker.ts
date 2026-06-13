@@ -53,12 +53,24 @@ function stateOf(inv: PlacementInvoice): string {
   return i === -1 ? '' : loc.slice(i + 1).trim();
 }
 
-/** Names of all recruiters on the placement, joined for the single cell. */
-function recruiterNames(inv: PlacementInvoice): string {
+/** Trimmed, non-empty recruiter names in order (recruiter 1, 2, 3…). */
+function recruiterList(inv: PlacementInvoice): string[] {
   return (inv.recruiters || [])
     .map((r) => (r?.name || '').trim())
-    .filter(Boolean)
-    .join(' / ');
+    .filter(Boolean);
+}
+
+/** Candidate Recruiter = the first (primary) recruiter on the placement. */
+function candidateRecruiter(inv: PlacementInvoice): string {
+  return recruiterList(inv)[0] || '';
+}
+
+/**
+ * Client Recruiter = the SECOND recruiter on the placement. If it's a
+ * three-way split, recruiters 2+ are joined so none are dropped.
+ */
+function clientRecruiter(inv: PlacementInvoice): string {
+  return recruiterList(inv).slice(1).join(' / ');
 }
 
 /** Invoice amount for whichever contract type applies. */
@@ -89,10 +101,10 @@ export const TRACKER_COLUMNS: TrackerColumn[] = [
   { header: 'Invoice Amount', value: (inv) => invoiceAmount(inv) },
   // I
   { header: 'Position Title', value: (inv) => inv.newPosition || '' },
-  // J
-  { header: 'Candidate Recruiter', value: (inv) => recruiterNames(inv) },
-  // K - no client-recruiter field on the form; left blank
-  { header: 'Client Recruiter', value: () => '' },
+  // J - candidate-side recruiter = the primary (first) recruiter
+  { header: 'Candidate Recruiter', value: (inv) => candidateRecruiter(inv) },
+  // K - client-side recruiter = the second recruiter on the split
+  { header: 'Client Recruiter', value: (inv) => clientRecruiter(inv) },
   // L - commission not paid out at placement time
   { header: 'Recruiter Payment', value: () => 'Not Paid' },
   // M
