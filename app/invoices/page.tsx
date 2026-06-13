@@ -677,22 +677,18 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   }, [showToast]);
 
   // Click a historical Loxo placement → fetch full detail on demand
-  const handleLoxoPlacementSelect = useCallback(async (placement: LoxoPlacementSummary) => {
-    // If we already have a draft for this placement, just load that
-    // (restoring it first if it was soft-deleted)
+  const handleLoxoPlacementSelect = useCallback(async (
+    placement: LoxoPlacementSummary,
+    opts: { force?: boolean } = {},
+  ) => {
     const existingDraft = draftsByPlacementId.get(placement.id);
-    if (existingDraft) {
-      if (existingDraft.deleted) {
-        const restored: LoxoDraft = { ...existingDraft, deleted: false, deletedAt: undefined, deletedReason: undefined };
-        fetch('/api/loxo/drafts', {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: existingDraft.id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
-        }).catch(console.warn);
-        setLoxoDrafts((prev) => prev.map((d) => (d.id === existingDraft.id ? restored : d)));
-        handleLoxoDraftSelect(restored);
-      } else {
-        handleLoxoDraftSelect(existingDraft);
-      }
+
+    // An APPROVED draft is the record of what was actually invoiced and sent,
+    // so keep its saved snapshot. For everything else we re-fetch LIVE from
+    // Loxo, so edits made in Loxo after the placement was created (a corrected
+    // base salary, contract fee, etc.) are reflected. `force` always re-fetches.
+    if (existingDraft && existingDraft.status === 'approved' && !existingDraft.deleted && !opts.force) {
+      handleLoxoDraftSelect(existingDraft);
       return;
     }
 
@@ -712,7 +708,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         hint_job_title:   placement.jobTitle        ?? '',
         hint_start_date:  placement.startDate       ?? '',
       });
-      const res = await fetch(`/api/loxo/generate?${hintParams.toString()}`);
+      const res = await fetch(`/api/loxo/generate?${hintParams.toString()}`, { cache: 'no-store' });
       if (!res.ok) {
         const e = await res.json().catch(() => ({}));
         throw new Error(e.error || `Failed (${res.status})`);
@@ -730,37 +726,74 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       };
       setActiveInvoice(inv);
 
-      // Auto-save as a draft so it shows in the drafts section next time
+      // Refresh (or create) the stored draft snapshot with the LIVE data,
+      // preserving the draft's identity and clearing any stale soft-delete.
+      const now = new Date().toISOString();
       const draft: LoxoDraft = {
         id:                `loxo_${placement.id}`,
         placementId:       placement.id,
-        status:            'pending',
-        createdAt:         new Date().toISOString(),
+        status:            existingDraft && existingDraft.status !== 'approved' ? existingDraft.status : 'pending',
+        createdAt:         existingDraft?.createdAt ?? now,
         candidateFullName: inv.candidateFullName,
         institutionName:   inv.institutionName,
         recruiter:         inv.recruiters?.[0]?.name ?? '',
         officialStartDate: inv.officialStartDate,
-        invoiceAmount: getInvoiceAmount(inv),
-        invoiceData: data.invoiceData,
+        invoiceAmount:     getInvoiceAmount(inv),
+        invoiceData:       data.invoiceData,
       };
-      // Save to OneDrive drafts store
-      fetch('/api/loxo/drafts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(draft),
-      }).catch(console.warn);
+
+      if (existingDraft) {
+        // Update the existing snapshot in place (PUT, so we don't duplicate it).
+        fetch('/api/loxo/drafts', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: draft.id, updates: {
+            candidateFullName: draft.candidateFullName,
+            institutionName:   draft.institutionName,
+            recruiter:         draft.recruiter,
+            officialStartDate: draft.officialStartDate,
+            invoiceAmount:     draft.invoiceAmount,
+            invoiceData:       draft.invoiceData,
+            deleted: false, deletedAt: null, deletedReason: null,
+          } }),
+        }).catch(console.warn);
+      } else {
+        fetch('/api/loxo/drafts', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(draft),
+        }).catch(console.warn);
+      }
       setLoxoDrafts((prev) => {
         const deduped = prev.filter((d) => d.placementId !== placement.id);
         return [...deduped, draft];
       });
 
-      showToast(`Auto-filled from Loxo: ${inv.candidateFullName || 'placement #' + placement.id}`, 'success');
+      showToast(
+        `${existingDraft ? 'Refreshed' : 'Auto-filled'} from Loxo: ${inv.candidateFullName || 'placement #' + placement.id}`,
+        'success'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load placement';
       showToast(msg, 'error');
       setActiveLoxoPlacementId(null);
     } finally { setLoadingLoxoDetail(false); }
   }, [draftsByPlacementId, handleLoxoDraftSelect, showToast]);
+
+  // Manual "pull the latest from Loxo" for the active placement — forces a
+  // re-fetch even for approved invoices.
+  const refreshActiveFromLoxo = useCallback(() => {
+    const pid = activeLoxoPlacementId
+      ?? (activeLoxoId?.startsWith('loxo_') ? Number(activeLoxoId.slice(5)) : null);
+    if (pid == null || !Number.isFinite(pid)) return;
+    const summary =
+      loxoPlacements.find((pl) => pl.id === pid) ??
+      historicalPlacements.find((pl) => pl.id === pid) ??
+      {
+        id: pid, candidateName: activeInvoice?.candidateFullName ?? '',
+        institutionName: activeInvoice?.institutionName ?? '', jobTitle: '',
+        startDate: activeInvoice?.officialStartDate ?? '', salary: 0, status: '', createdAt: '',
+      };
+    handleLoxoPlacementSelect(summary as LoxoPlacementSummary, { force: true });
+  }, [activeLoxoPlacementId, activeLoxoId, loxoPlacements, historicalPlacements, activeInvoice, handleLoxoPlacementSelect]);
 
   // View a historical placement in the preview — fetches the full detail
   // from Loxo (placement + job + person + company) the same way an active
@@ -1178,6 +1211,15 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                   </div>
                 );
               })()}
+              {isLoxoSource && (
+                <div className="px-4 pt-3 flex items-center justify-between">
+                  <span className="text-[10px] uppercase tracking-[.08em] text-[var(--gray-dk)]">Loxo source</span>
+                  <button type="button" onClick={refreshActiveFromLoxo} disabled={loadingLoxoDetail}
+                    className="text-[11px] text-[var(--blue)] hover:underline disabled:opacity-50">
+                    {loadingLoxoDetail ? 'Refreshing…' : '↻ Refresh from Loxo'}
+                  </button>
+                </div>
+              )}
               <div className="p-4 border-b border-[var(--border)]">
                 <CompensationEditor
                   invoice={activeInvoice}
