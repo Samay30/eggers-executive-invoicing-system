@@ -10,6 +10,7 @@ import { PlacementInvoice, emptyInvoice, ContractType, FeeBasis } from './types'
 // ── UPDATE THESE after visiting /api/loxo/fields ─────────────────────
 const SLUG_CONTRACT_TYPE        = 'contract_type';
 const SLUG_FEE_PERCENTAGE       = 'fee_percentage';
+const SLUG_FEE_TYPE             = 'fee_type';
 const SLUG_FEE_BASIS            = 'fee_basis';
 const SLUG_OUT_OF_BUILDING_DATE = 'out_of_building_date';
 const SLUG_FIRST_TIME_CLIENT    = 'first_time_client';
@@ -94,14 +95,36 @@ export function mapLoxoToInvoice(
   if (!contractType) contractType = 'contingent';
   inv.contractType = contractType;
 
-  // Fee % — custom field first, then placement/job fee fields.
-  // Values like 0.25 are treated as fractions (→ 25%).
-  let feePct =
+  // Fee — read straight off the Loxo placement. The placement form has a
+  // Fee value plus a Fee type ("Percentage" or a flat dollar amount), so
+  // fee_type decides how the number is interpreted:
+  //   Percentage → it is the contract fee %, invoice = total comp × fee%
+  //   Flat/Fixed → it is the invoice dollar amount directly
+  // Custom field first, then the native placement field, then the job.
+  const feeTypeRaw = String(
+    placement.fee_type ??
+    job.fee_type ??
+    customField<string>(df, SLUG_FEE_TYPE, '')
+  ).toLowerCase();
+  const feeIsFlat = /flat|fixed|amount|dollar|\$|usd/.test(feeTypeRaw);
+
+  const rawFee =
     Number(customField(df, SLUG_FEE_PERCENTAGE, 0)) ||
     Number(placement.fee_percentage ?? placement.fee ?? 0) ||
     Number(job.fee_percentage ?? job.fee ?? 0) || 0;
-  if (!Number.isFinite(feePct) || feePct < 0) feePct = 0;
-  if (feePct > 0 && feePct <= 1) feePct = Math.round(feePct * 10000) / 100;
+
+  let feePct  = 0;
+  let flatFee = 0;
+  if (feeIsFlat) {
+    // A flat fee is the invoice amount itself (no percentage math).
+    flatFee = Number.isFinite(rawFee) && rawFee > 0 ? rawFee : 0;
+  } else {
+    // Percentage. Values like 0.25 are treated as fractions (→ 25%).
+    feePct = rawFee;
+    if (!Number.isFinite(feePct) || feePct < 0) feePct = 0;
+    if (feePct > 0 && feePct <= 1) feePct = Math.round(feePct * 10000) / 100;
+  }
+
   const feeBasisRaw = customField<string>(df, SLUG_FEE_BASIS, '').toLowerCase();
   const feeBasis: FeeBasis =
     feeBasisRaw.includes('bonus') ? 'base_plus_bonus'
@@ -111,7 +134,8 @@ export function mapLoxoToInvoice(
   const baseSalary = placement.salary ?? 0;
   const year1Bonus = placement.bonus  ?? 0;
   const totalComp  = feeBasis === 'base_plus_bonus' ? baseSalary + year1Bonus : baseSalary;
-  const invoiceAmt = totalComp * (feePct / 100);
+  const computedAmt = totalComp * (feePct / 100);
+  const invoiceAmt  = flatFee > 0 ? flatFee : computedAmt;
 
   inv.contingent = {
     feeBasis,

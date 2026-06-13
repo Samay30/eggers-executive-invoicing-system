@@ -11,11 +11,15 @@ export interface LoxoPlacement {
   job_id?:               number;   // Optional — not always present on the detail record
   person_id?:            number;   // Optional — guard before use
   start_date?:           string;
+  end_date?:             string;
   salary?:               number;
   bonus?:                number;
   notes?:                string;
   fee?:                  number | string;
+  fee_type?:             string;   // "Percentage" | "Flat" / "Fixed" (Loxo placement form)
   fee_percentage?:       number | string;
+  currency?:             string;
+  placement_type?:       string;   // e.g. "Full Time"
   dynamic_fields?:       LoxoDynamicField[];
   out_of_building_date?: string;
   first_time_client?:    boolean;
@@ -31,6 +35,7 @@ export interface LoxoJob {
   job_contacts?:    LoxoJobContact[];
   // Fee fields — names vary by tenant configuration
   fee?:             number | string;
+  fee_type?:        string;
   fee_percentage?:  number | string;
 }
 

@@ -145,14 +145,11 @@ export async function createCalendarEvent(args: {
   const testRecipient = (process.env.EMAIL_TEST_RECIPIENT || '').trim();
   if (testRecipient) { attendee = testRecipient; optional = []; redirectedTo = testRecipient; }
 
-  // All-day event: midnight-to-next-midnight in a fixed tz (Eggers = Central)
+  // 8:00–9:00 AM event on the start date, in a fixed tz (Eggers = Central)
   const tz = process.env.CALENDAR_TIMEZONE || 'Central Standard Time';
   const ymd = /^\d{4}-\d{2}-\d{2}$/.test(args.startDate)
     ? args.startDate
     : new Date().toISOString().split('T')[0];
-  const next = new Date(`${ymd}T00:00:00Z`);
-  next.setUTCDate(next.getUTCDate() + 1);
-  const endYmd = next.toISOString().split('T')[0];
 
   const token = await getAccessToken();
   const attendees: Array<Record<string, unknown>> = [
@@ -170,9 +167,9 @@ export async function createCalendarEvent(args: {
     body: JSON.stringify({
       subject:   args.subject,
       body:      { contentType: 'HTML', content: args.htmlBody },
-      isAllDay:  true,
-      start:     { dateTime: `${ymd}T00:00:00`,    timeZone: tz },
-      end:       { dateTime: `${endYmd}T00:00:00`, timeZone: tz },
+      isAllDay:  false,
+      start:     { dateTime: `${ymd}T08:00:00`, timeZone: tz },
+      end:       { dateTime: `${ymd}T09:00:00`, timeZone: tz },
       attendees,
       reminderMinutesBeforeStart: 1440,
       transactionId: `ees-placement-${args.invoiceId}`,
@@ -324,14 +321,15 @@ export function buildStartDateInviteICS(
   }
 
   const startDate  = toICSDate(input.officialStartDate);
-  const endDateObj = new Date(
-    parseInt(startDate.slice(0, 4)),
-    parseInt(startDate.slice(4, 6)) - 1,
-    parseInt(startDate.slice(6, 8)) + 1
-  );
-  const endDate = `${endDateObj.getFullYear()}${String(endDateObj.getMonth() + 1).padStart(2, '0')}${String(endDateObj.getDate()).padStart(2, '0')}`;
   const now     = toICSTimestamp(new Date());
   const uid     = `ees-placement-${input.invoiceId}@eggersesearch.com`;
+
+  // Start-date event runs 8:00–9:00 AM in Eggers' timezone (Central).
+  // A VTIMEZONE block makes the 8 AM local time unambiguous in Outlook,
+  // Google, and Apple Calendar (with DST handled correctly).
+  const tzid       = process.env.CALENDAR_TZID || 'America/Chicago';
+  const startLocal = `${startDate}T080000`;
+  const endLocal   = `${startDate}T090000`;
 
   const candidate = input.candidateFullName || 'Candidate';
   const bank      = input.institutionName   || 'Bank';
@@ -362,12 +360,30 @@ export function buildStartDateInviteICS(
     'PRODID:-//Eggers Executive Search//Invoice Portal//EN',
     'CALSCALE:GREGORIAN',
     'METHOD:PUBLISH',
+    // Central Time definition so the 8 AM start resolves correctly everywhere.
+    'BEGIN:VTIMEZONE',
+    `TZID:${tzid}`,
+    'BEGIN:DAYLIGHT',
+    'TZOFFSETFROM:-0600',
+    'TZOFFSETTO:-0500',
+    'TZNAME:CDT',
+    'DTSTART:19700308T020000',
+    'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU',
+    'END:DAYLIGHT',
+    'BEGIN:STANDARD',
+    'TZOFFSETFROM:-0500',
+    'TZOFFSETTO:-0600',
+    'TZNAME:CST',
+    'DTSTART:19701101T020000',
+    'RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU',
+    'END:STANDARD',
+    'END:VTIMEZONE',
     'BEGIN:VEVENT',
     `UID:${uid}`,
     'SEQUENCE:0',
     `DTSTAMP:${now}`,
-    `DTSTART;VALUE=DATE:${startDate}`,
-    `DTEND;VALUE=DATE:${endDate}`,
+    `DTSTART;TZID=${tzid}:${startLocal}`,
+    `DTEND;TZID=${tzid}:${endLocal}`,
     `SUMMARY:${icsEscape(summary)}`,
     `DESCRIPTION:${icsEscape(description)}`,
   ];

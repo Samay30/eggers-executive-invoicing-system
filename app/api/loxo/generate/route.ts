@@ -93,8 +93,16 @@ export async function GET(request: NextRequest) {
       job_id:               jobId            ?? 0,
       person_id:            personId         ?? 0,
       start_date:           p.start_date     ?? p.started_at ?? hints.startDate ?? '',
+      end_date:             p.end_date       ?? p.ended_at ?? '',
       salary:               p.salary         ?? p.base_salary ?? 0,
       bonus:                p.bonus          ?? p.year1_bonus ?? 0,
+      // Fee — the placement form's Fee value + Fee type. Pulled through so
+      // the mapper can turn it into the contract fee % / invoice amount.
+      fee:                  p.fee            ?? p.fee_amount ?? 0,
+      fee_type:             p.fee_type       ?? p.feeType ?? '',
+      fee_percentage:       p.fee_percentage ?? p.feePercentage ?? undefined,
+      currency:             p.currency       ?? p.salary_currency ?? '',
+      placement_type:       p.placement_type ?? p.employment_type ?? p.type ?? '',
       notes:                p.notes          ?? p.note ?? '',
       dynamic_fields:       p.dynamic_fields ?? p.custom_fields ?? [],
       out_of_building_date: p.out_of_building_date ?? '',
@@ -109,6 +117,10 @@ export async function GET(request: NextRequest) {
       company_id:      job?.company_id      ?? 0,
       job_owners:      job?.job_owners      ?? job?.owners    ?? [],
       job_contacts:    job?.job_contacts    ?? job?.contacts  ?? [],
+      // Job-level fee fields are a fallback when the placement has none.
+      fee:             job?.fee             ?? undefined,
+      fee_type:        job?.fee_type        ?? '',
+      fee_percentage:  job?.fee_percentage  ?? undefined,
     };
 
     const normalizedPerson = {

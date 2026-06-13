@@ -88,6 +88,9 @@ interface LoxoPlacementSummary {
 // See app/api/email/calendar-invite/route.ts.
 const COMMISSION_OPTIONS = [10, 20, 25, 30, 33, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 100];
 
+// Year shown in the read-only "Historical Data" sidebar section.
+const HISTORICAL_YEAR = 2026;
+
 // ── Auth gate ─────────────────────────────────────────────────────────
 export default function InvoicesPage() {
   const auth = useAuth();
@@ -331,6 +334,12 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [activeLoxoPlacementId, setActiveLoxoPlacementId] = useState<number | null>(null);
   const [loxoHiddenCount, setLoxoHiddenCount] = useState(0);
   const [loadingLoxoDetail, setLoadingLoxoDetail]   = useState(false);
+
+  // Historical Data — read-only snapshot of all 2026 placements (lazy-loaded)
+  const [historicalPlacements, setHistoricalPlacements] = useState<LoxoPlacementSummary[]>([]);
+  const [historicalLoading, setHistoricalLoading]       = useState(false);
+  const [historicalError, setHistoricalError]           = useState<string | null>(null);
+  const [historicalLoaded, setHistoricalLoaded]         = useState(false);
   // Track which placement IDs already have a saved draft (to show status)
   const draftsByPlacementId = useMemo(() => {
     const map = new Map<number, LoxoDraft>();
@@ -465,6 +474,24 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     } catch (err) {
       setLoxoPlacementsError(err instanceof Error ? err.message : 'Could not load Loxo placements');
     } finally { setLoxoPlacementsLoading(false); }
+  }, []);
+
+  // Load the read-only historical snapshot of all placements for the year.
+  // Lazy: only runs the first time the user expands the Historical Data section.
+  const loadHistorical = useCallback(async () => {
+    setHistoricalLoading(true); setHistoricalError(null);
+    try {
+      const res = await fetch(`/api/loxo/historical?year=${HISTORICAL_YEAR}`, { cache: 'no-store' });
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({}));
+        throw new Error(e.error || `Failed (${res.status})`);
+      }
+      const data = await res.json();
+      setHistoricalPlacements(Array.isArray(data.placements) ? data.placements : []);
+      setHistoricalLoaded(true);
+    } catch (err) {
+      setHistoricalError(err instanceof Error ? err.message : 'Could not load historical placements');
+    } finally { setHistoricalLoading(false); }
   }, []);
 
   const loadLog = useCallback(async () => {
@@ -982,6 +1009,12 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           loxoHiddenCount={loxoHiddenCount}
           onLoxoLoadMore={() => loadLoxoPlacements(loxoScrollId)}
           onLoxoPlacementsRefresh={() => loadLoxoPlacements(null)}
+          // Historical Data (read-only 2026 snapshot)
+          historicalPlacements={historicalPlacements}
+          historicalLoading={historicalLoading}
+          historicalError={historicalError}
+          historicalLoaded={historicalLoaded}
+          onHistoricalLoad={loadHistorical}
           // Local uploads
           invoices={invoices} activeLocalId={activeId}
           onLocalSelect={handleLocalSelect}
@@ -1086,7 +1119,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             </div>
             <div className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md bg-[var(--blue-lt)] border border-[var(--border)]">
               <span className="text-[14px] mt-[1px]">📅</span>
-              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to Jason&apos;s Outlook for the candidate&apos;s start date.</div>
+              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to Jason&apos;s Outlook for the candidate&apos;s start date at 8:00 AM.</div>
             </div>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setModalOpen(false)}
@@ -1146,6 +1179,12 @@ interface SidebarPanelProps {
   loxoPage: string | null; loxoTotal: number;
   loxoHiddenCount: number;
   onLoxoLoadMore: () => void; onLoxoPlacementsRefresh: () => void;
+  // Historical Data (read-only 2026 snapshot)
+  historicalPlacements: LoxoPlacementSummary[];
+  historicalLoading: boolean;
+  historicalError: string | null;
+  historicalLoaded: boolean;
+  onHistoricalLoad: () => void;
   invoices: PlacementInvoice[]; activeLocalId: string;
   onLocalSelect: (id: string) => void;
   onUpload: (file: File) => void; fileInputRef: React.RefObject<HTMLInputElement>;
@@ -1171,6 +1210,8 @@ function SidebarPanel(p: SidebarPanelProps) {
 
   // ── Deleted section data (collapsed by default) ─────────────────
   const [deletedOpen, setDeletedOpen] = useState(false);
+  // ── Historical Data section (collapsed by default, lazy-loaded) ──
+  const [historicalOpen, setHistoricalOpen] = useState(false);
   const deletedOneDriveIds = useMemo(
     () => new Set(p.deletedOneDrive.map((e) => e.id)),
     [p.deletedOneDrive]
@@ -1376,6 +1417,64 @@ function SidebarPanel(p: SidebarPanelProps) {
               </div>
             );
           })
+        )}
+      </div>
+
+      {/* ── Historical Data (read-only 2026 snapshot) ─────────────── */}
+      <div className="border-t border-[var(--border)] mt-1 flex-shrink-0">
+        <button type="button"
+          onClick={() => {
+            const next = !historicalOpen;
+            setHistoricalOpen(next);
+            if (next && !p.historicalLoaded && !p.historicalLoading) p.onHistoricalLoad();
+          }}
+          className="w-full px-[14px] pt-3 pb-2 flex items-center justify-between text-left hover:bg-[var(--bg)]">
+          <div className="flex items-center gap-1">
+            <span className={`text-[9px] text-[var(--gray)] transition-transform ${historicalOpen ? 'rotate-90' : ''}`}>▶</span>
+            <span className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">Historical Data</span>
+            <span className="text-[9px] text-[var(--gray)]">{HISTORICAL_YEAR}</span>
+          </div>
+          {p.historicalLoaded && (
+            <span className="text-[10px] text-[var(--gray)]">{p.historicalPlacements.length}</span>
+          )}
+        </button>
+        {historicalOpen && (
+          <>
+            {p.historicalLoading && (
+              <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading {HISTORICAL_YEAR} placements…</p>
+            )}
+            {p.historicalError && (
+              <p className="px-[14px] pb-2 text-[11px] text-[var(--red)] leading-relaxed">{p.historicalError}</p>
+            )}
+            {p.historicalLoaded && !p.historicalLoading && p.historicalPlacements.length === 0 && (
+              <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements recorded in {HISTORICAL_YEAR}.</p>
+            )}
+            {p.historicalPlacements.map((placement) => (
+              <div key={`hist-${placement.id}`}
+                className="flex items-start gap-[9px] pl-[14px] pr-[8px] py-[8px] border-l-[3px] border-transparent">
+                <div className="flex-1 min-w-0">
+                  <div className="text-[11px] font-semibold text-[var(--text)] truncate">
+                    {placement.candidateName || `Placement #${placement.id}`}
+                  </div>
+                  <div className="text-[10px] text-[var(--gray-dk)] truncate">
+                    {placement.institutionName || placement.jobTitle || '—'}
+                  </div>
+                  <div className="flex items-center gap-2 mt-[2px]">
+                    {placement.startDate && (
+                      <span className="text-[9px] text-[var(--gray)]">
+                        Start: {new Date(placement.startDate).toLocaleDateString()}
+                      </span>
+                    )}
+                    {placement.salary > 0 && (
+                      <span className="text-[9px] text-[var(--gray)]">
+                        ${Math.round(placement.salary / 1000)}k
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </>
         )}
       </div>
 
