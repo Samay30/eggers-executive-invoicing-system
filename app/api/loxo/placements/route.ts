@@ -59,11 +59,10 @@ export async function GET(request: NextRequest) {
   const days    = Math.max(1, Math.min(365, Number(searchParams.get('days') || '30')));
   const sinceMs = Date.now() - days * 24 * 60 * 60 * 1000;
 
-  // Minimum age — placements must be at least this old to show (default 7
-  // days). Gives Loxo data a settling period: accidental stage moves get
-  // reverted before the placement ever reaches the invoice portal.
-  // Override with ?minAgeDays=0 to show brand-new placements too.
-  const minAgeDays = Math.max(0, Math.min(365, Number(searchParams.get('minAgeDays') ?? '7')));
+  // Minimum age — placements must be at least this old to show (default 0
+  // = real time). Override with ?minAgeDays=N to add a settling period so
+  // accidental stage moves get reverted before reaching the portal.
+  const minAgeDays = Math.max(0, Math.min(365, Number(searchParams.get('minAgeDays') ?? '0')));
   const maxMs      = Date.now() - minAgeDays * 24 * 60 * 60 * 1000;
 
   try {

@@ -49,9 +49,14 @@ interface LoxoDraft {
 // Placements must be at least this old before the portal surfaces them.
 // Override per environment with NEXT_PUBLIC_PLACEMENT_MIN_AGE_DAYS
 // (set to 0 in .env.local while testing fresh placements; unset = 7).
+// Placements must be at least this old before the portal surfaces them in
+// the active "Loxo Placements" list. Default 0 = show in real time as soon
+// as they're made. Set NEXT_PUBLIC_PLACEMENT_MIN_AGE_DAYS to a positive
+// number to re-introduce a settling delay if accidental stage moves become
+// a problem.
 const MIN_PLACEMENT_AGE_DAYS = (() => {
   const v = Number(process.env.NEXT_PUBLIC_PLACEMENT_MIN_AGE_DAYS);
-  return Number.isFinite(v) && v >= 0 ? v : 7;
+  return Number.isFinite(v) && v >= 0 ? v : 0;
 })();
 function isAgedEnough(iso?: string): boolean {
   if (!iso) return true;
@@ -715,6 +720,50 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     } finally { setLoadingLoxoDetail(false); }
   }, [draftsByPlacementId, handleLoxoDraftSelect, showToast]);
 
+  // View a historical placement in the preview — fetches the full detail
+  // from Loxo (placement + job + person + company) the same way an active
+  // placement does, but does NOT create or save a draft, so the read-only
+  // historical snapshot never pushes anything into the active queue.
+  const handleLoxoHistoricalSelect = useCallback(async (placement: LoxoPlacementSummary) => {
+    clearActiveSource();
+    setActiveLoxoPlacementId(placement.id);
+    setLoadingLoxoDetail(true);
+    setActiveInvoice(null);
+    try {
+      const hintParams = new URLSearchParams({
+        placementId:      String(placement.id),
+        hint_institution: placement.institutionName ?? '',
+        hint_candidate:   placement.candidateName   ?? '',
+        hint_job_title:   placement.jobTitle        ?? '',
+        hint_start_date:  placement.startDate       ?? '',
+      });
+      const res = await fetch(`/api/loxo/generate?${hintParams.toString()}`);
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({}));
+        throw new Error(e.error || `Failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (!data.invoiceData) throw new Error('No invoice data returned');
+
+      const base = emptyInvoice();
+      const existing = draftsByPlacementId.get(placement.id);
+      const inv: PlacementInvoice = {
+        ...base,
+        ...(data.invoiceData as PlacementInvoice),
+        id:       `loxo_${placement.id}`,
+        fileName: `Loxo placement #${placement.id}`,
+        status:   (existing?.status === 'approved' ? 'approved' : 'draft') as any,
+      };
+      setActiveInvoice(inv);
+      showToast(`Loaded from Loxo: ${inv.candidateFullName || 'placement #' + placement.id}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load placement';
+      showToast(msg, 'error');
+      setActiveLoxoPlacementId(null);
+    } finally { setLoadingLoxoDetail(false); }
+  }, [draftsByPlacementId, showToast]);
+
+
   const handleFileUpload = useCallback((file: File) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -1015,6 +1064,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
           historicalError={historicalError}
           historicalLoaded={historicalLoaded}
           onHistoricalLoad={loadHistorical}
+          onHistoricalSelect={handleLoxoHistoricalSelect}
           // Local uploads
           invoices={invoices} activeLocalId={activeId}
           onLocalSelect={handleLocalSelect}
@@ -1185,6 +1235,7 @@ interface SidebarPanelProps {
   historicalError: string | null;
   historicalLoaded: boolean;
   onHistoricalLoad: () => void;
+  onHistoricalSelect: (p: LoxoPlacementSummary) => void;
   invoices: PlacementInvoice[]; activeLocalId: string;
   onLocalSelect: (id: string) => void;
   onUpload: (file: File) => void; fileInputRef: React.RefObject<HTMLInputElement>;
@@ -1449,31 +1500,41 @@ function SidebarPanel(p: SidebarPanelProps) {
             {p.historicalLoaded && !p.historicalLoading && p.historicalPlacements.length === 0 && (
               <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements recorded in {HISTORICAL_YEAR}.</p>
             )}
-            {p.historicalPlacements.map((placement) => (
-              <div key={`hist-${placement.id}`}
-                className="flex items-start gap-[9px] pl-[14px] pr-[8px] py-[8px] border-l-[3px] border-transparent">
-                <div className="flex-1 min-w-0">
-                  <div className="text-[11px] font-semibold text-[var(--text)] truncate">
-                    {placement.candidateName || `Placement #${placement.id}`}
+            {p.historicalPlacements.map((placement) => {
+              const isActive  = placement.id === p.activeLoxoPlacementId;
+              const isLoading = p.loadingLoxoDetail && isActive;
+              return (
+                <button key={`hist-${placement.id}`} type="button"
+                  onClick={() => p.onHistoricalSelect(placement)}
+                  disabled={p.loadingLoxoDetail}
+                  className={`group w-full flex items-start gap-[9px] pl-[14px] pr-[8px] py-[8px] border-l-[3px] text-left transition-all disabled:opacity-60
+                    ${isActive ? 'bg-[var(--blue-lt)] border-[var(--blue)]' : 'border-transparent hover:bg-[var(--bg)]'}`}>
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[11px] font-semibold text-[var(--text)] truncate">
+                      {placement.candidateName || `Placement #${placement.id}`}
+                    </div>
+                    <div className="text-[10px] text-[var(--gray-dk)] truncate">
+                      {placement.institutionName || placement.jobTitle || '—'}
+                    </div>
+                    <div className="flex items-center gap-2 mt-[2px]">
+                      {placement.startDate && (
+                        <span className="text-[9px] text-[var(--gray)]">
+                          Start: {new Date(placement.startDate).toLocaleDateString()}
+                        </span>
+                      )}
+                      {placement.salary > 0 && (
+                        <span className="text-[9px] text-[var(--gray)]">
+                          ${Math.round(placement.salary / 1000)}k
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[10px] text-[var(--gray-dk)] truncate">
-                    {placement.institutionName || placement.jobTitle || '—'}
-                  </div>
-                  <div className="flex items-center gap-2 mt-[2px]">
-                    {placement.startDate && (
-                      <span className="text-[9px] text-[var(--gray)]">
-                        Start: {new Date(placement.startDate).toLocaleDateString()}
-                      </span>
-                    )}
-                    {placement.salary > 0 && (
-                      <span className="text-[9px] text-[var(--gray)]">
-                        ${Math.round(placement.salary / 1000)}k
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))}
+                  <span className="text-[9px] text-[var(--gray)] flex-shrink-0 mt-[2px]">
+                    {isLoading ? 'loading…' : 'view'}
+                  </span>
+                </button>
+              );
+            })}
           </>
         )}
       </div>

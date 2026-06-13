@@ -25,11 +25,21 @@ export function mapLoxoToInvoice(
   const inv = emptyInvoice();
   const df  = placement.dynamic_fields;
 
-  // Recruiters — from job.job_owners
-  inv.recruiters = (job.job_owners ?? []).slice(0, 3).map((u) => ({
-    name:  u.name  ?? '',
-    email: u.email ?? '',
-  }));
+  // Recruiters — from job.job_owners. When the placement has no job (or the
+  // job carries no owners) fall back to owner/split data on the placement
+  // itself, which is where Loxo records the split owners.
+  const pAny = placement as unknown as Record<string, any>;
+  let recruiterSource: any[] = (job.job_owners ?? []) as any[];
+  if (recruiterSource.length === 0) {
+    const splitOwners = (pAny.splits ?? pAny.owners ?? pAny.recruiters ?? [])
+      .map((s: any) => s?.owner ?? s?.user ?? s)
+      .filter(Boolean);
+    if (splitOwners.length > 0) recruiterSource = splitOwners;
+  }
+  inv.recruiters = recruiterSource.slice(0, 3).map((u: any) => ({
+    name:  u?.name ?? [u?.first_name, u?.last_name].filter(Boolean).join(' ') ?? '',
+    email: u?.email ?? '',
+  })).filter((r: { name: string; email: string }) => r.name || r.email);
 
   // Client / bank
   inv.institutionName = company.name ?? '';
@@ -68,10 +78,13 @@ export function mapLoxoToInvoice(
     person.full_name ??
     `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim();
 
+  const personAny = person as unknown as Record<string, any>;
   const prevProfile = (person.person_job_profiles ?? []).find((p) => !p.current)
     ?? person.person_job_profiles?.[0];
-  inv.previousInstitution = prevProfile?.company_name ?? '';
-  inv.previousPosition    = prevProfile?.title        ?? '';
+  inv.previousInstitution =
+    firstStr(prevProfile?.company_name, personAny.company_name, personAny.current_company);
+  inv.previousPosition =
+    firstStr(prevProfile?.title, personAny.title, personAny.current_title);
 
   inv.officialStartDate = toIso(placement.start_date) ?? '';
   inv.outOfBuildingDate =
@@ -79,10 +92,14 @@ export function mapLoxoToInvoice(
     toIso(customField<string>(df, SLUG_OUT_OF_BUILDING_DATE, '')) ??
     '';
 
-  inv.newPosition            = job.title          ?? '';
-  inv.bankLocationMarket     = job.location        ?? '';
-  inv.specificBranchLocation = job.office_location ?? '';
-  inv.notes                  = placement.notes     ?? '';
+  const jobAny     = job as unknown as Record<string, any>;
+  const companyAny = company as unknown as Record<string, any>;
+  const cityState  = [jobAny.city ?? companyAny.city, jobAny.state ?? companyAny.state]
+    .filter(Boolean).join(', ');
+  inv.newPosition            = firstStr(job.title, jobAny.name);
+  inv.bankLocationMarket     = firstStr(job.location, jobAny.location_name, cityState);
+  inv.specificBranchLocation = firstStr(job.office_location, jobAny.office);
+  inv.notes                  = firstStr(placement.notes);
 
   // Compensation
   const contractTypeRaw = customField<string>(df, SLUG_CONTRACT_TYPE, '').toLowerCase();
@@ -147,6 +164,18 @@ export function mapLoxoToInvoice(
   };
 
   return inv;
+}
+
+// First non-empty, trimmed string from the candidates (treats '' as missing
+// so fallback chains work even when Loxo returns empty strings).
+function firstStr(...vals: unknown[]): string {
+  for (const v of vals) {
+    if (v != null) {
+      const s = String(v).trim();
+      if (s) return s;
+    }
+  }
+  return '';
 }
 
 function findApContact(people: NonNullable<LoxoCompany['company_people']>[number][]) {

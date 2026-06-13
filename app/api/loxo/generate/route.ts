@@ -87,8 +87,11 @@ export async function GET(request: NextRequest) {
     const person  = rawPerson?.person   ?? rawPerson  ?? {};
     const company = rawCompany?.company ?? rawCompany ?? {};
 
-    // 4. Normalize — fall back to hints when API fields are empty
+    // 4. Normalize — spread the raw record first so NO native field is lost,
+    // then layer hint fallbacks and safe defaults on top. Hand-picking only
+    // a few fields (the old approach) is what left most parameters unmapped.
     const normalizedPlacement = {
+      ...p,
       id:                   p.id             ?? placementId,
       job_id:               jobId            ?? 0,
       person_id:            personId         ?? 0,
@@ -110,6 +113,7 @@ export async function GET(request: NextRequest) {
     };
 
     const normalizedJob = {
+      ...(job ?? {}),
       id:              job?.id              ?? 0,
       title:           job?.title           ?? job?.name ?? hints.jobTitle,
       location:        job?.location        ?? job?.city ?? '',
@@ -124,6 +128,7 @@ export async function GET(request: NextRequest) {
     };
 
     const normalizedPerson = {
+      ...(person ?? {}),
       id:                  person?.id         ?? 0,
       full_name:           person?.full_name   ?? person?.name
                            ?? (person?.first_name || person?.last_name
@@ -137,6 +142,7 @@ export async function GET(request: NextRequest) {
     };
 
     const normalizedCompany = {
+      ...(company ?? {}),
       id:                  company?.id                  ?? 0,
       // Use hint_institution when company fetch failed (job_id missing or 404)
       name:                company?.name                ?? hints.institution,
