@@ -5,7 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
-import { appendTrackerRow } from '@/lib/graph';
+import { appendTrackerRow, upsertTrackerRow } from '@/lib/graph';
 import { buildTrackerRow, buildTrackerRecord, summariseTrackerRow } from '@/lib/tracker';
 import { PlacementInvoice, RecruiterCommission } from '@/lib/types';
 
@@ -26,11 +26,13 @@ export async function POST(request: NextRequest) {
 
   let invoice: PlacementInvoice;
   let commissions: RecruiterCommission[] = [];
+  let mode: 'append' | 'upsert' = 'append';
   try {
     const body = await request.json();
     invoice = body.invoice;
     if (!invoice || typeof invoice !== 'object') throw new Error('missing invoice');
     if (Array.isArray(body.commissions)) commissions = body.commissions;
+    if (body.mode === 'upsert') mode = 'upsert';
   } catch {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
   }
@@ -50,8 +52,10 @@ export async function POST(request: NextRequest) {
   const summary = summariseTrackerRow(invoice);
 
   try {
-    const range = await appendTrackerRow(values, record);
-    return NextResponse.json({ ok: true, range, summary });
+    const range = mode === 'upsert'
+      ? await upsertTrackerRow(values, record)
+      : await appendTrackerRow(values, record);
+    return NextResponse.json({ ok: true, range, summary, mode });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[tracker/append]', message);

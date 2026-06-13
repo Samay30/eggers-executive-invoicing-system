@@ -370,6 +370,9 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [sending, setSending]       = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [modalOpen, setModalOpen]   = useState(false);
+  // Approver can re-send an already-approved invoice (e.g. wrong info was sent
+  // the first time). Turning this on also re-opens the editors for a fix.
+  const [resendMode, setResendMode] = useState(false);
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [extraCc, setExtraCc]       = useState('');
   const [toast, setToast]           = useState<{ message: string; type?: 'success' | 'error' } | null>(null);
@@ -401,6 +404,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
 
   // ── Sync commissions when active invoice changes ──────────────────
   useEffect(() => {
+    setResendMode(false); // leave resend mode when switching invoices
     if ((activeInvoice as any)?.overrideHtml) {
       userHasEdited.current = true;
       setEditableHtml((activeInvoice as any).overrideHtml);
@@ -537,6 +541,39 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     if (loxoPlacements.length === 0 && loxoPlacementsError) return;
 
     const liveById = new Map(loxoPlacements.map((p) => [p.id, p]));
+    const now      = new Date().toISOString();
+
+    // ── Re-hire: bring back candidates who are hired again in Loxo ────
+    // If a draft we AUTO-removed (not_hired / loxo_removed) now matches a live
+    // placement that is no longer not-hired, un-delete it so it returns to the
+    // active Loxo Placements list and refetches in real time. User-deleted
+    // drafts (reason 'user') are left alone — only the user restores those.
+    const toRestore = loxoDrafts.filter((d) => {
+      if (!d.deleted) return false;
+      if (d.deletedReason !== 'not_hired' && d.deletedReason !== 'loxo_removed') return false;
+      const live = liveById.get(d.placementId);
+      return !!live && live.hiredStatus !== 'not_hired';
+    });
+    if (toRestore.length > 0) {
+      for (const d of toRestore) {
+        fetch('/api/loxo/drafts', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: d.id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
+        }).catch(console.warn);
+      }
+      const restoreIds = new Set(toRestore.map((d) => d.id));
+      setLoxoDrafts((prev) => prev.map((d) =>
+        restoreIds.has(d.id)
+          ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined }
+          : d
+      ));
+      const n = toRestore.length;
+      showToast(
+        `${n} candidate${n === 1 ? '' : 's'} hired again in Loxo — restored to Loxo Placements`,
+        'success'
+      );
+    }
+
     const reasons  = new Map<number, 'loxo_removed' | 'not_hired'>();
 
     // (1) Live placements that came back explicitly not-hired.
@@ -576,7 +613,6 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     const toFlag = loxoDrafts.filter((d) => !d.deleted && reasons.has(d.placementId));
     if (toFlag.length === 0) return;
 
-    const now = new Date().toISOString();
     for (const d of toFlag) {
       const reason = reasons.get(d.placementId)!;
       fetch('/api/loxo/drafts', {
@@ -1054,12 +1090,13 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         throw new Error(d.error || 'Calendar invite send failed');
       }
 
-      // Tracker — commissions correctly in dep array
+      // Tracker — first send appends a new row; a resend UPDATES the existing
+      // row for this candidate (correcting it) instead of adding a duplicate.
       fetch('/api/tracker/append', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ invoice: invoiceForSend, commissions }),
+        body: JSON.stringify({ invoice: invoiceForSend, commissions, mode: resendMode ? 'upsert' : 'append' }),
       }).then((r) => r.json()).then((d) => {
-        if (d.ok) console.log('[tracker] appended at', d.range);
+        if (d.ok) console.log(`[tracker] ${d.mode === 'upsert' ? 'updated' : 'appended'} at`, d.range);
         else if (d.skipped) console.log('[tracker] skipped:', d.reason);
         else console.warn('[tracker] failed:', d.error);
       }).catch((e) => console.warn('[tracker] error:', e));
@@ -1075,7 +1112,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       }
 
       const sentTo = [email.toEmail, ...allCc];
-      showToast(`Sent to ${sentTo.length} recipient(s)`, 'success');
+      showToast(`${resendMode ? 'Resent' : 'Sent'} to ${sentTo.length} recipient(s)`, 'success');
       setExtraCc('');
       setActiveInvoice(invoiceForSend);
       if (!activeOneDriveId && !activeLoxoId && !activeLoxoPlacementId) {
@@ -1084,8 +1121,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       appendLogEntry(buildLogEntry(invoiceForSend, sentTo, activeOneDriveId ? 'onedrive' : 'upload'));
     } catch (err: any) {
       showToast(err?.text || err?.message || 'Send failed', 'error');
-    } finally { setSending(false); }
-  }, [activeInvoice, email, editableHtml, extraCc, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, showToast, appendLogEntry]);
+    } finally { setSending(false); setResendMode(false); }
+  }, [activeInvoice, email, editableHtml, extraCc, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, showToast, appendLogEntry]);
 
   const invoiceStatus = (activeInvoice?.status as string) || 'draft';
   const isLoxoSource  = !!(activeLoxoId || activeLoxoPlacementId);
@@ -1179,7 +1216,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
               isEditing={isEditingPreview}
               onToggleEdit={() => setIsEditingPreview((v) => !v)}
               onMarkEdited={() => { userHasEdited.current = true; }}
-              canEdit={isSubmitter ? invoiceStatus === 'draft' : isApprover && invoiceStatus !== 'approved'}
+              canEdit={isSubmitter ? invoiceStatus === 'draft' : isApprover && (invoiceStatus !== 'approved' || resendMode)}
               isLoxoSource={isLoxoSource}
             />
           )}
@@ -1224,17 +1261,20 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                 <CompensationEditor
                   invoice={activeInvoice}
                   onChange={handleCompChange}
-                  readOnly={invoiceStatus === 'approved'}
+                  readOnly={invoiceStatus === 'approved' && !resendMode}
                 />
                 <CommissionEditor
                   recruiters={activeInvoice.recruiters} commissions={commissions}
                   onChange={(c) => { userHasEdited.current = false; setCommissions(c); }}
-                  readOnly={invoiceStatus === 'approved'}
+                  readOnly={invoiceStatus === 'approved' && !resendMode}
                   invoiceAmount={getInvoiceAmount(activeInvoice)}
                 />
               </div>
               {isApprover ? (
-                <ApprovePanel invoice={activeInvoice} email={email} sending={sending} onApprove={handleApprove} />
+                <ApprovePanel invoice={activeInvoice} email={email} sending={sending} onApprove={handleApprove}
+                  resendMode={resendMode}
+                  onStartResend={() => setResendMode(true)}
+                  onCancelResend={() => setResendMode(false)} />
               ) : (
                 <SubmitPanel invoice={activeInvoice} email={email} submitting={submitting} onSubmit={handleSubmitForApproval} />
               )}
@@ -1849,8 +1889,9 @@ function SubmitPanel({ invoice, email, submitting, onSubmit }: {
 }
 
 // ── Approve panel ─────────────────────────────────────────────────────
-function ApprovePanel({ invoice, email, sending, onApprove }: {
+function ApprovePanel({ invoice, email, sending, onApprove, resendMode, onStartResend, onCancelResend }: {
   invoice: PlacementInvoice; email: ReturnType<typeof buildEmail>; sending: boolean; onApprove: () => void;
+  resendMode: boolean; onStartResend: () => void; onCancelResend: () => void;
 }) {
   const recipients = buildRecipientList(invoice);
   const { to, cc } = splitToCc(recipients);
@@ -1887,10 +1928,40 @@ function ApprovePanel({ invoice, email, sending, onApprove }: {
       )}
       <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray)] mb-2 mt-4">Invoice Total</div>
       <div className="text-[20px] font-bold text-[var(--text)] mb-4">{formatCurrency(invoiceAmount)}</div>
-      <button onClick={onApprove} disabled={sending || status === 'approved'}
-        className="w-full py-2 text-[13px] font-semibold rounded-md bg-[var(--blue)] text-white hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed">
-        {status === 'approved' ? '✓ Approved & Sent' : sending ? 'Sending…' : 'Approve & Send Invoice'}
-      </button>
+
+      {status === 'approved' && !resendMode ? (
+        <>
+          <div className="w-full py-2 text-[13px] font-semibold rounded-md bg-[var(--green-lt)] text-[var(--green)] text-center">
+            ✓ Approved &amp; Sent
+          </div>
+          <button onClick={onStartResend}
+            className="w-full mt-2 py-2 text-[13px] font-semibold rounded-md border border-[var(--blue)] text-[var(--blue)] hover:bg-[var(--blue-lt)]">
+            Resend invoice
+          </button>
+          <div className="text-[10px] text-[var(--gray)] mt-2 leading-relaxed text-center">
+            Resend with corrected info if the wrong details went out. Updates the existing tracker row.
+          </div>
+        </>
+      ) : resendMode ? (
+        <>
+          <button onClick={onApprove} disabled={sending}
+            className="w-full py-2 text-[13px] font-semibold rounded-md bg-[var(--blue)] text-white hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed">
+            {sending ? 'Resending…' : 'Resend invoice now'}
+          </button>
+          <button onClick={onCancelResend} disabled={sending}
+            className="w-full mt-2 py-2 text-[12px] rounded-md border border-[var(--border)] bg-white hover:bg-[var(--bg)] disabled:opacity-50">
+            Cancel
+          </button>
+          <div className="text-[10px] text-[var(--gray)] mt-2 leading-relaxed text-center">
+            Editing is unlocked — fix the details (or use Refresh from Loxo), then resend.
+          </div>
+        </>
+      ) : (
+        <button onClick={onApprove} disabled={sending}
+          className="w-full py-2 text-[13px] font-semibold rounded-md bg-[var(--blue)] text-white hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed">
+          {sending ? 'Sending…' : 'Approve & Send Invoice'}
+        </button>
+      )}
       {email.subject && (
         <div className="text-[10px] text-[var(--gray)] mt-2 text-center truncate" title={email.subject}>
           Subject: {email.subject}

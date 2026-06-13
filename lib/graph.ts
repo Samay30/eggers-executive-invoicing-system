@@ -457,6 +457,118 @@ export async function appendTrackerRow(
   }
   return `${sheet}!${target}`;
 }
+
+// ── Update an existing tracker row (used on resend) ──────────────────
+// Finds the row previously written for this invoice — matched by Candidate
+// Name (+ Bank Info) — and overwrites the data columns with corrected values
+// instead of appending a duplicate. Workflow-status columns and any column we
+// don't have a value for are left untouched, so manual edits in the sheet
+// survive. Falls back to appending if no matching row is found (e.g. the row
+// was deleted, or the correction changed the candidate name itself).
+const PRESERVE_ON_UPDATE = new Set(['pending/received', 'recruiter payment']);
+
+export async function upsertTrackerRow(
+  values: (string | number | boolean | null)[],
+  record: Record<string, string | number | boolean | null>,
+): Promise<string> {
+  const driveId = process.env.TRACKER_DRIVE_ID;
+  const fileId  = process.env.TRACKER_FILE_ID;
+  const sheet   = process.env.TRACKER_SHEET || 'Master Invoice Tracker';
+  if (!driveId || !fileId) {
+    throw new Error('Tracker not configured: set TRACKER_DRIVE_ID and TRACKER_FILE_ID.');
+  }
+
+  const token  = await getAccessToken();
+  const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}`;
+
+  // Read the whole used range (headers + data) so we can locate the row.
+  const usedRes = await fetch(`${wsBase}/usedRange(valuesOnly=true)?$select=address,values`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!usedRes.ok) {
+    const err = await usedRes.text();
+    throw new Error(`Tracker usedRange read failed: ${usedRes.status} ${err}`);
+  }
+  const used = await usedRes.json();
+  const grid: unknown[][] = Array.isArray(used.values) ? used.values : [];
+  if (grid.length < 2) {
+    // No data rows yet — nothing to update, so append instead.
+    return appendTrackerRow(values, record);
+  }
+
+  // First row number of the used range (data normally starts at row 1).
+  let firstRow = 1;
+  if (typeof used.address === 'string') {
+    const a = used.address.split('!').pop() || '';
+    const m = a.match(/^[A-Z]+(\d+)/);
+    if (m) firstRow = parseInt(m[1], 10);
+  }
+
+  const headers = (grid[0] as unknown[]).map((h) => (h == null ? '' : String(h)));
+  const headerIdx = new Map<string, number>();
+  headers.forEach((h, i) => headerIdx.set(h.trim().toLowerCase(), i));
+
+  const norm = (v: unknown) => (v == null ? '' : String(v).trim().toLowerCase());
+  const recGet = (header: string): string | number | boolean | null | undefined => {
+    const k = header.trim().toLowerCase();
+    for (const [rk, rv] of Object.entries(record)) {
+      if (rk.trim().toLowerCase() === k) return rv;
+    }
+    return undefined;
+  };
+
+  const nameIdx  = headerIdx.get('candidate name');
+  const bankIdx  = headerIdx.get('bank info');
+  const wantName = norm(recGet('Candidate Name'));
+  const wantBank = norm(recGet('Bank Info'));
+
+  // Find the matching data row (last match wins if there are duplicates).
+  let matchRow = -1; // 1-based worksheet row number
+  if (nameIdx != null && wantName) {
+    for (let r = 1; r < grid.length; r++) {
+      const row    = grid[r] as unknown[];
+      const nameOk = norm(row[nameIdx]) === wantName;
+      const bankOk = bankIdx == null || !wantBank || norm(row[bankIdx]) === wantBank;
+      if (nameOk && bankOk) matchRow = firstRow + r;
+    }
+    if (matchRow === -1) {
+      // Retry on candidate name alone if the composite match found nothing.
+      for (let r = 1; r < grid.length; r++) {
+        if (norm((grid[r] as unknown[])[nameIdx]) === wantName) matchRow = firstRow + r;
+      }
+    }
+  }
+
+  if (matchRow === -1) {
+    return appendTrackerRow(values, record);
+  }
+
+  // Merge: overwrite data columns with corrected values; keep workflow-status
+  // columns and anything we don't have a value for.
+  const existingRow = grid[matchRow - firstRow] as unknown[];
+  const newRow = headers.map((h, i) => {
+    const key      = h.trim().toLowerCase();
+    const existing = (existingRow[i] ?? null) as string | number | boolean | null;
+    if (PRESERVE_ON_UPDATE.has(key)) return existing;
+    const rv = recGet(h);
+    if (rv === undefined || rv === null || rv === '') return existing;
+    return rv;
+  });
+
+  const endCol = columnLetter(headers.length);
+  const target = `A${matchRow}:${endCol}${matchRow}`;
+  const writeRes = await fetch(`${wsBase}/range(address='${target}')`, {
+    method:  'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ values: [newRow] }),
+  });
+  if (!writeRes.ok) {
+    const err = await writeRes.text();
+    throw new Error(`Tracker row update failed (${target}): ${writeRes.status} ${err}`);
+  }
+  return `${sheet}!${target} (updated)`;
+}
+
 /** Convert a 1-based column number to its Excel letter (1→A, 27→AA, etc.). */
 function columnLetter(n: number): string {
   let s = '';
