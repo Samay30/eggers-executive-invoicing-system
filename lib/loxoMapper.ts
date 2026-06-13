@@ -4,7 +4,7 @@
 // After deploying, visit /api/loxo/fields to see your exact custom field slugs
 // and update the SLUG_* constants below to match.
 
-import { LoxoPlacement, LoxoJob, LoxoPerson, LoxoCompany, customField } from './loxo';
+import { LoxoPlacement, LoxoJob, LoxoPerson, LoxoCompany, LoxoDynamicField, customField } from './loxo';
 import { PlacementInvoice, emptyInvoice, ContractType, FeeBasis } from './types';
 
 // ── UPDATE THESE after visiting /api/loxo/fields ─────────────────────
@@ -112,35 +112,14 @@ export function mapLoxoToInvoice(
   if (!contractType) contractType = 'contingent';
   inv.contractType = contractType;
 
-  // Fee — read straight off the Loxo placement. The placement form has a
-  // Fee value plus a Fee type ("Percentage" or a flat dollar amount), so
-  // fee_type decides how the number is interpreted:
-  //   Percentage → it is the contract fee %, invoice = total comp × fee%
-  //   Flat/Fixed → it is the invoice dollar amount directly
-  // Custom field first, then the native placement field, then the job.
-  const feeTypeRaw = String(
-    placement.fee_type ??
-    job.fee_type ??
-    customField<string>(df, SLUG_FEE_TYPE, '')
-  ).toLowerCase();
-  const feeIsFlat = /flat|fixed|amount|dollar|\$|usd/.test(feeTypeRaw);
-
-  const rawFee =
-    Number(customField(df, SLUG_FEE_PERCENTAGE, 0)) ||
-    Number(placement.fee_percentage ?? placement.fee ?? 0) ||
-    Number(job.fee_percentage ?? job.fee ?? 0) || 0;
-
-  let feePct  = 0;
-  let flatFee = 0;
-  if (feeIsFlat) {
-    // A flat fee is the invoice amount itself (no percentage math).
-    flatFee = Number.isFinite(rawFee) && rawFee > 0 ? rawFee : 0;
-  } else {
-    // Percentage. Values like 0.25 are treated as fractions (→ 25%).
-    feePct = rawFee;
-    if (!Number.isFinite(feePct) || feePct < 0) feePct = 0;
-    if (feePct > 0 && feePct <= 1) feePct = Math.round(feePct * 10000) / 100;
-  }
+  // Fee — the Loxo placement form has a Fee value + a Fee type. Field names
+  // and value formats vary by tenant, so resolveFee pulls defensively:
+  //   • numbers may arrive as strings with %, $, or commas ("25%", "$25,000")
+  //   • the fee may live in a dynamic/custom field, not a native one
+  //   • the type may be explicit ("Percentage"/"Flat") or only inferable
+  const fee     = resolveFee(placement, job, df);
+  const feePct  = fee.percent;   // contract fee % (0 when a flat fee applies)
+  const flatFee = fee.flat;      // flat invoice amount (0 when a % applies)
 
   const feeBasisRaw = customField<string>(df, SLUG_FEE_BASIS, '').toLowerCase();
   const feeBasis: FeeBasis =
@@ -167,6 +146,92 @@ export function mapLoxoToInvoice(
   };
 
   return inv;
+}
+
+// ── Fee resolution ───────────────────────────────────────────────────
+// Loxo tenants differ in how the placement Fee is stored: a native field,
+// a dynamic/custom field, a number, or a formatted string ("25%", "$25,000").
+// resolveFee normalises all of that into either a percentage or a flat amount.
+
+interface ResolvedFee { percent: number; flat: number; }
+
+// Parse a fee value that may be a number or a string with %, $, or commas.
+function parseFeeToken(raw: unknown): { value: number; hadPercent: boolean; hadDollar: boolean } {
+  if (raw == null) return { value: NaN, hadPercent: false, hadDollar: false };
+  if (typeof raw === 'number') return { value: raw, hadPercent: false, hadDollar: false };
+  const s = String(raw);
+  const hadPercent = s.includes('%');
+  const hadDollar  = /\$|usd|dollar/i.test(s);
+  const cleaned = s.replace(/[^0-9.\-]/g, '');     // strip %, $, commas, spaces, text
+  const value = cleaned === '' ? NaN : Number(cleaned);
+  return { value, hadPercent, hadDollar };
+}
+
+// Find a dynamic/custom field whose slug or name contains ALL the given
+// keywords (case-insensitive). Returns its raw value, or undefined.
+function findDynamicFee(fields: LoxoDynamicField[] | undefined, ...needles: string[]): unknown {
+  if (!fields?.length) return undefined;
+  const f = fields.find((x) => {
+    const key = `${x.slug ?? ''} ${x.name ?? ''}`.toLowerCase();
+    return needles.every((n) => key.includes(n));
+  });
+  return f?.value;
+}
+
+function resolveFee(
+  placement: LoxoPlacement,
+  job: LoxoJob,
+  df: LoxoDynamicField[] | undefined,
+): ResolvedFee {
+  // Explicit fee-type hint from any available source ('' falls through).
+  const feeTypeRaw = String(
+    placement.fee_type ||
+    job.fee_type ||
+    customField<string>(df, SLUG_FEE_TYPE, '') ||
+    (findDynamicFee(df, 'fee', 'type') ?? '')
+  ).toLowerCase();
+  const typeSaysFlat    = /flat|fixed|amount|dollar|\$|usd|retain/.test(feeTypeRaw);
+  const typeSaysPercent = /percent|%|pct/.test(feeTypeRaw);
+
+  // Candidate fee values, most specific first.
+  const pAny = placement as unknown as Record<string, unknown>;
+  const jAny = job as unknown as Record<string, unknown>;
+  const candidates: unknown[] = [
+    customField<unknown>(df, SLUG_FEE_PERCENTAGE, undefined),
+    findDynamicFee(df, 'fee', 'percent'),
+    findDynamicFee(df, 'fee'),                       // any field mentioning "fee"
+    pAny.fee_percentage,
+    pAny.fee,
+    pAny.fee_amount,
+    jAny.fee_percentage,
+    jAny.fee,
+  ];
+
+  let chosen = { value: NaN, hadPercent: false, hadDollar: false };
+  for (const c of candidates) {
+    const t = parseFeeToken(c);
+    if (Number.isFinite(t.value) && t.value > 0) { chosen = t; break; }
+  }
+  if (!Number.isFinite(chosen.value) || chosen.value <= 0) {
+    return { percent: 0, flat: 0 };
+  }
+
+  // Decide flat vs percentage:
+  // explicit type → symbol carried on the value → magnitude heuristic.
+  let isFlat: boolean;
+  if (typeSaysFlat && !typeSaysPercent)            isFlat = true;
+  else if (typeSaysPercent && !typeSaysFlat)       isFlat = false;
+  else if (chosen.hadDollar && !chosen.hadPercent) isFlat = true;
+  else if (chosen.hadPercent)                      isFlat = false;
+  else                                             isFlat = chosen.value > 100; // 25 → %, 25000 → $
+
+  if (isFlat) {
+    return { percent: 0, flat: Math.round(chosen.value * 100) / 100 };
+  }
+  // Percentage. A fraction like 0.25 means 25%.
+  let pct = chosen.value;
+  if (pct > 0 && pct <= 1) pct = Math.round(pct * 10000) / 100;
+  return { percent: pct, flat: 0 };
 }
 
 // First non-empty, trimmed string from the candidates (treats '' as missing
