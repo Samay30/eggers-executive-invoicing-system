@@ -32,9 +32,10 @@ const INTERNAL_EMAILS = new Set([
 
 // ── Formatting helpers ───────────────────────────────────────────────
 export function formatCurrency(amount: number): string {
-  if (!Number.isFinite(amount) || amount === 0) return '$0';
-  const sign  = amount < 0 ? '-' : '';
-  const whole = Math.round(Math.abs(amount));
+  const n = Number(amount);
+  if (!Number.isFinite(n) || n === 0) return '$0';
+  const sign  = n < 0 ? '-' : '';
+  const whole = Math.round(Math.abs(n));
   const withCommas = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   return `${sign}$${withCommas}`;
 }
@@ -74,13 +75,14 @@ function nl2br(s: string): string {
 export function getContingentBreakdown(inv: PlacementInvoice): { totalCompensation: number; invoiceAmount: number } {
   const c = inv.contingent;
   if (!c) return { totalCompensation: 0, invoiceAmount: 0 };
-  const totalCompensation = c.feeBasis === 'base_plus_bonus'
-    ? (c.baseSalary || 0) + (c.year1Bonus || 0)
-    : (c.baseSalary || 0);
-  const derived = Math.round(totalCompensation * ((c.contractFeePercent || 0) / 100));
+  const base  = Number(c.baseSalary) || 0;
+  const bonus = Number(c.year1Bonus) || 0;
+  const pct   = Number(c.contractFeePercent) || 0;
+  const totalCompensation = c.feeBasis === 'base_plus_bonus' ? base + bonus : base;
+  const derived = Math.round(totalCompensation * (pct / 100));
   return {
     totalCompensation,
-    invoiceAmount: derived > 0 ? derived : Math.round(c.invoiceAmount || 0),
+    invoiceAmount: derived > 0 ? derived : Math.round(Number(c.invoiceAmount) || 0),
   };
 }
 
@@ -89,9 +91,9 @@ export function getInvoiceAmount(inv: PlacementInvoice): number {
     const r = inv.retained;
     if (!r) return 0;
     const byPayment = r.thisInvoicePayment
-      ? [0, r.payment1, r.payment2, r.payment3][r.thisInvoicePayment] || 0
+      ? Number([0, r.payment1, r.payment2, r.payment3][r.thisInvoicePayment]) || 0
       : 0;
-    return Math.round(byPayment > 0 ? byPayment : (r.invoiceAmount || 0));
+    return Math.round(byPayment > 0 ? byPayment : (Number(r.invoiceAmount) || 0));
   }
   // contingent — also covers unspecified contract type with comp data
   return getContingentBreakdown(inv).invoiceAmount;

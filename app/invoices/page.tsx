@@ -237,7 +237,7 @@ function CompensationEditor({ invoice, onChange, readOnly }: {
             <div className="flex items-center gap-2">
               <div className={`${labelCls} flex-1`}>Base Salary ($)</div>
               <input type="number" min="0" step="1000" disabled={readOnly}
-                value={invoice.contingent.baseSalary || ''}
+                value={Number(invoice.contingent.baseSalary) || ''}
                 onChange={(e) => setContingent('baseSalary', num(e.target.value))}
                 className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
             </div>
@@ -254,7 +254,7 @@ function CompensationEditor({ invoice, onChange, readOnly }: {
               <div className="flex items-center gap-2">
                 <div className={`${labelCls} flex-1`}>Year 1 Bonus ($)</div>
                 <input type="number" min="0" step="1000" disabled={readOnly}
-                  value={invoice.contingent.year1Bonus || ''}
+                  value={Number(invoice.contingent.year1Bonus) || ''}
                   onChange={(e) => setContingent('year1Bonus', num(e.target.value))}
                   className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
               </div>
@@ -273,7 +273,7 @@ function CompensationEditor({ invoice, onChange, readOnly }: {
               <div key={n} className="flex items-center gap-2">
                 <div className={`${labelCls} flex-1`}>Payment {n} ($)</div>
                 <input type="number" min="0" step="1000" disabled={readOnly}
-                  value={(invoice.retained as any)[`payment${n}`] || ''}
+                  value={Number((invoice.retained as any)[`payment${n}`]) || ''}
                   onChange={(e) => setRetained(`payment${n}`, num(e.target.value))}
                   className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
               </div>

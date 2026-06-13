@@ -148,8 +148,11 @@ export function mapLoxoToInvoice(
     : feeBasisRaw.includes('base') ? 'base_only'
     : '';
 
-  const baseSalary = placement.salary ?? 0;
-  const year1Bonus = placement.bonus  ?? 0;
+  // Loxo returns salary/bonus as strings ("250000.0"), so coerce to real
+  // numbers — otherwise the math works (JS coerces in ×) but formatCurrency
+  // sees a string, Number.isFinite is false, and it renders $0.
+  const baseSalary = Number(placement.salary) || 0;
+  const year1Bonus = Number(placement.bonus)  || 0;
   const totalComp  = feeBasis === 'base_plus_bonus' ? baseSalary + year1Bonus : baseSalary;
   const computedAmt = totalComp * (feePct / 100);
   const invoiceAmt  = flatFee > 0 ? flatFee : computedAmt;
