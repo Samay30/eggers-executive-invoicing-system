@@ -594,6 +594,60 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       );
     }
 
+    // ── Re-hire via verification: a candidate we auto-removed may be RE-PLACED
+    // later. If the re-placement sits outside the live 30-day fetch, the
+    // live-list check above can't see it, so we re-verify those auto-removed
+    // drafts directly against Loxo. Any that Loxo now reports as a valid
+    // (hired) placement are un-deleted and returned to Loxo Placements (the
+    // orphan-active merge then surfaces them even while outside the fetch
+    // window). User-deleted drafts (reason 'user') are left alone.
+    const deletedToRecheck = loxoDrafts
+      .filter((d) =>
+        d.deleted &&
+        (d.deletedReason === 'not_hired' || d.deletedReason === 'loxo_removed') &&
+        !liveById.has(d.placementId))
+      .map((d) => d.placementId);
+
+    if (deletedToRecheck.length > 0) {
+      try {
+        const ids = Array.from(new Set(deletedToRecheck)).slice(0, 50).join(',');
+        const res = await fetch(`/api/loxo/verify?ids=${encodeURIComponent(ids)}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          const rehired = new Set<number>(Array.isArray(data.existing) ? data.existing : []);
+          const stillGone = new Set<number>([
+            ...((Array.isArray(data.removed)  ? data.removed  : []) as number[]),
+            ...((Array.isArray(data.notHired) ? data.notHired : []) as number[]),
+          ]);
+          const rehireDraftIds = loxoDrafts
+            .filter((d) => d.deleted && rehired.has(d.placementId) && !stillGone.has(d.placementId))
+            .map((d) => d.id);
+          if (rehireDraftIds.length > 0) {
+            const set = new Set(rehireDraftIds);
+            for (const id of rehireDraftIds) {
+              fetch('/api/loxo/drafts', {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
+              }).catch(console.warn);
+            }
+            // Don't let the "missing draft" verifier below re-flag what we just
+            // confirmed is hired again.
+            for (const pid of rehired) verifiedExistingIds.current.add(pid);
+            setLoxoDrafts((prev) => prev.map((d) =>
+              set.has(d.id)
+                ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined }
+                : d
+            ));
+            const n = rehireDraftIds.length;
+            showToast(
+              `${n} candidate${n === 1 ? '' : 's'} re-placed in Loxo — restored to Loxo Placements`,
+              'success'
+            );
+          }
+        }
+      } catch { /* re-hire verification is best-effort */ }
+    }
+
     const reasons  = new Map<number, 'loxo_removed' | 'not_hired'>();
 
     // (1) Live placements that came back explicitly not-hired.
@@ -1612,7 +1666,32 @@ function SidebarPanel(p: SidebarPanelProps) {
   // 24 hours, and keeps any placement that has an in-progress (pending or
   // submitted) draft until its invoice is approved. Once approved it drops
   // out here and is shown under Historical Data instead.
-  const unsentPlacements = p.loxoPlacements.filter((placement) => {
+  // The live Loxo fetch only looks back 30 days. A still-pending/submitted
+  // placement that ages past that window would otherwise fall out of the
+  // fetch and silently disappear (or drift into Historical Data) even though
+  // it was never approved. Re-introduce those active drafts as synthetic rows
+  // so an unapproved placement ALWAYS stays in Loxo Placements until approval,
+  // regardless of age. (Deleted / not-hired drafts are excluded — the removal
+  // sync already moves those to the Deleted section.)
+  const liveIds = new Set(p.loxoPlacements.map((pl) => pl.id));
+  const orphanActivePlacements: LoxoPlacementSummary[] = p.loxoDrafts
+    .filter((d) =>
+      !d.deleted &&
+      (d.status === 'pending' || d.status === 'submitted') &&
+      !liveIds.has(d.placementId))
+    .map((d) => ({
+      id:              d.placementId,
+      candidateName:   d.candidateFullName,
+      institutionName: d.institutionName,
+      jobTitle:        d.invoiceData?.newPosition ?? '',
+      startDate:       d.officialStartDate ?? '',
+      salary:          0,
+      status:          d.status,
+      createdAt:       d.createdAt,
+      hiredStatus:     'unknown',
+    }));
+
+  const unsentPlacements = [...p.loxoPlacements, ...orphanActivePlacements].filter((placement) => {
     const draft = p.draftsByPlacementId.get(placement.id);
     if (draft?.deleted) return false;
     // Candidate pulled out of the placement in Loxo — drop from the active
