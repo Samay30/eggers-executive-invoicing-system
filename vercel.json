@@ -3,6 +3,9 @@
   "outputDirectory": ".next",
   "framework": "nextjs",
   "regions": ["iad1"],
+  "crons": [
+    { "path": "/api/loxo/scan", "schedule": "*/10 * * * *" }
+  ],
   "headers": [
     {
       "source": "/api/(.*)",

@@ -722,6 +722,27 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     return () => clearInterval(id);
   }, [loadLoxoPlacements, loadLoxoDrafts]);
 
+  // New-placement detection + Adrian notification, independent of the Loxo
+  // webhook. Runs on load and every 5 minutes while the portal is open; the
+  // server route creates a pending draft for any new hired placement and
+  // emails Adrian once. Vercel Cron runs the same scan when no one is online.
+  useEffect(() => {
+    let cancelled = false;
+    const scan = async () => {
+      try {
+        const res = await fetch('/api/loxo/scan', { method: 'POST' });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!cancelled && data && (data.created > 0 || data.notified > 0)) {
+          loadLoxoDrafts(); // surface the freshly-created pending drafts
+        }
+      } catch { /* best-effort */ }
+    };
+    scan();
+    const id = setInterval(scan, 5 * 60 * 1000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [loadLoxoDrafts]);
+
   const appendLogEntry = useCallback(async (entry: LogEntry) => {
     setLogEntries((prev) => [...prev, entry]);
     try {
