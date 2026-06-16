@@ -942,12 +942,12 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     setInvoices((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
   }, []);
 
-  // Manual "Client Invoice Information" edits. This data is supplemental and
-  // is NOT used to build the invoice email, so we don't reset userHasEdited
-  // or touch the preview HTML — we just persist it onto the active invoice
-  // (and the local uploads list, where applicable; Loxo drafts persist it on
-  // submit alongside the rest of invoiceData).
+  // Manual "Client Invoice Information" edits. This data is supplemental, but
+  // it IS rendered into the invoice email body, so we reset userHasEdited so
+  // the email preview regenerates from data as the user types — building the
+  // section out live in the center preview. We never auto-add recipients.
   const handleClientInvoiceInfoChange = useCallback((info: ClientInvoiceInfo) => {
+    userHasEdited.current = false; // regenerate the preview from data
     setActiveInvoice((prev) => {
       if (!prev) return prev;
       const updated = { ...prev, clientInvoiceInfo: info };
@@ -1889,12 +1889,29 @@ function SidebarPanel(p: SidebarPanelProps) {
             {visibleHistorical.map((placement) => {
               const isActive  = placement.id === p.activeLoxoPlacementId;
               const isLoading = p.loadingLoxoDetail && isActive;
+              const draft     = p.draftsByPlacementId.get(placement.id);
+              // Historical rows show the SAME status indicator as the active
+              // Loxo Placements list. An approved placement that moved here
+              // keeps its green "sent" check; a pending/submitted one keeps its
+              // yellow/orange marker. Items that reached Historical Data without
+              // a tracked draft are completed/closed placements, so they read
+              // as sent (green).
+              const status    = draft?.status ?? 'approved';
               return (
                 <button key={`hist-${placement.id}`} type="button"
                   onClick={() => p.onHistoricalSelect(placement)}
                   disabled={p.loadingLoxoDetail}
                   className={`group w-full flex items-start gap-[9px] pl-[14px] pr-[8px] py-[8px] border-l-[3px] text-left transition-all disabled:opacity-60
                     ${isActive ? 'bg-[var(--blue-lt)] border-[var(--blue)]' : 'border-transparent hover:bg-[var(--bg)]'}`}>
+                  {/* Status indicator: green check = sent (approved), yellow check = pending */}
+                  <div className={`flex-shrink-0 mt-[3px] w-[14px] h-[14px] rounded-full flex items-center justify-center text-[9px] font-bold leading-none
+                    ${isLoading            ? 'bg-[var(--border)] animate-pulse'
+                    : status === 'approved' ? 'bg-[var(--green-lt)] text-[var(--green)]'
+                    : status === 'submitted'? 'bg-[#FFF3E0] text-[#E65100]'
+                    : status === 'pending'  ? 'bg-[#FFF8E1] text-[#F57F17]'
+                    : 'bg-[var(--bg)] border border-[var(--border)]'}`}>
+                    {!isLoading && (status === 'approved' ? '✓' : status === 'submitted' ? '→' : status === 'pending' ? '✓' : '')}
+                  </div>
                   <div className="flex-1 min-w-0">
                     <div className="text-[11px] font-semibold text-[var(--text)] truncate">
                       {placement.candidateName || `Placement #${placement.id}`}

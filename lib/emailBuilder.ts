@@ -13,6 +13,8 @@ import {
   PlacementInvoice,
   RecipientEntry,
   RecruiterCommission,
+  ClientInvoiceContact,
+  YesNo,
 } from './types';
 
 // ── Internal recipients (always included) ───────────────────────────
@@ -64,6 +66,140 @@ function esc(s: string): string {
 
 function nl2br(s: string): string {
   return esc(s).replace(/\r?\n/g, '<br>');
+}
+
+// ── Client Invoice Information (manual entry) ────────────────────────
+// Supplemental data the user types into the "Client Invoice Information"
+// section. It is rendered into the email body / preview ONLY when the user
+// has actually entered something, so invoices that don't use it look exactly
+// as they did before (no regression). It never adds TO/CC recipients — the
+// routing in buildRecipientList is untouched — it is body content only.
+
+function yesNoLabel(v: YesNo): string {
+  return v === 'yes' ? 'Yes' : v === 'no' ? 'No' : '';
+}
+
+function contactHasData(c?: ClientInvoiceContact): boolean {
+  return !!c && !!(c.name || c.position || c.email || c.phone || c.invoiceCc);
+}
+
+// True when any field in the Client Invoice Information section is filled.
+export function hasClientInvoiceInfo(inv: PlacementInvoice): boolean {
+  const ci = inv.clientInvoiceInfo;
+  if (!ci) return false;
+  if (ci.firstPlacementWithClient) return true;
+  const hq = ci.bankHeadquarters;
+  if (hq && (hq.bankName || hq.address)) return true;
+  const ap = ci.apBillingContact;
+  if (ap && (ap.name || ap.address || ap.phone || ap.email)) return true;
+  return (ci.hiringContacts || []).some(contactHasData);
+}
+
+// ── HTML rendering helpers for the section ───────────────────────────
+function ciiRow(label: string, value: string): string {
+  if (!value) return '';
+  return `  <tr><td style="color:#666;padding-right:14px;vertical-align:top;">${esc(label)}:</td><td>${esc(value)}</td></tr>`;
+}
+
+function ciiTable(rows: string[]): string[] {
+  const filled = rows.filter(Boolean);
+  if (filled.length === 0) return [];
+  return [
+    '<table cellpadding="3" cellspacing="0" style="border-collapse:collapse;margin-left:18px;font-family:Arial,sans-serif;font-size:13px;">',
+    ...filled,
+    '</table>',
+  ];
+}
+
+function ciiSubhead(title: string): string {
+  return `<p style="margin:12px 0 2px 18px;font-size:12px;color:#1F4F8A;"><strong>${esc(title)}</strong></p>`;
+}
+
+function buildClientInvoiceInfoHtml(inv: PlacementInvoice): string[] {
+  const ci = inv.clientInvoiceInfo;
+  if (!ci || !hasClientInvoiceInfo(inv)) return [];
+
+  const out: string[] = [];
+  out.push('<p style="margin:18px 0 4px 0;"><strong>CLIENT INVOICE INFORMATION:</strong></p>');
+
+  // 1st Placement with Client?
+  const fp = yesNoLabel(ci.firstPlacementWithClient);
+  out.push(...ciiTable([ciiRow('1st Placement with Client', fp)]));
+
+  // Bank Headquarters (first-time clients)
+  const hq = ci.bankHeadquarters;
+  if (hq && (hq.bankName || hq.address)) {
+    out.push(ciiSubhead('Bank Headquarters'));
+    out.push(...ciiTable([
+      ciiRow('Bank Name', hq.bankName),
+      ciiRow('Address', hq.address),
+    ]));
+  }
+
+  // Accounts Payable / Billing Contact
+  const ap = ci.apBillingContact;
+  if (ap && (ap.name || ap.address || ap.phone || ap.email)) {
+    out.push(ciiSubhead('Accounts Payable / Billing Contact'));
+    out.push(...ciiTable([
+      ciiRow('Name', ap.name),
+      ciiRow('Address', ap.address),
+      ciiRow('Phone', ap.phone),
+      ciiRow('Email', ap.email),
+    ]));
+  }
+
+  // Hiring Official / HR Contacts 1–3
+  (ci.hiringContacts || []).forEach((c, i) => {
+    if (!contactHasData(c)) return;
+    out.push(ciiSubhead(`Hiring Official / HR Contact ${i + 1}`));
+    out.push(...ciiTable([
+      ciiRow('Name', c.name),
+      ciiRow('Position / Title', c.position),
+      ciiRow('Email', c.email),
+      ciiRow('Phone', c.phone),
+      ciiRow('Invoice CC?', yesNoLabel(c.invoiceCc)),
+    ]));
+  });
+
+  return out;
+}
+
+function buildClientInvoiceInfoText(inv: PlacementInvoice): string[] {
+  const ci = inv.clientInvoiceInfo;
+  if (!ci || !hasClientInvoiceInfo(inv)) return [];
+
+  const out: string[] = ['', 'CLIENT INVOICE INFORMATION:'];
+  const fp = yesNoLabel(ci.firstPlacementWithClient);
+  if (fp) out.push(`  1st Placement with Client: ${fp}`);
+
+  const hq = ci.bankHeadquarters;
+  if (hq && (hq.bankName || hq.address)) {
+    out.push('', '  Bank Headquarters:');
+    if (hq.bankName) out.push(`    Bank Name: ${hq.bankName}`);
+    if (hq.address)  out.push(`    Address:   ${hq.address}`);
+  }
+
+  const ap = ci.apBillingContact;
+  if (ap && (ap.name || ap.address || ap.phone || ap.email)) {
+    out.push('', '  Accounts Payable / Billing Contact:');
+    if (ap.name)    out.push(`    Name:    ${ap.name}`);
+    if (ap.address) out.push(`    Address: ${ap.address}`);
+    if (ap.phone)   out.push(`    Phone:   ${ap.phone}`);
+    if (ap.email)   out.push(`    Email:   ${ap.email}`);
+  }
+
+  (ci.hiringContacts || []).forEach((c, i) => {
+    if (!contactHasData(c)) return;
+    out.push('', `  Hiring Official / HR Contact ${i + 1}:`);
+    if (c.name)     out.push(`    Name:            ${c.name}`);
+    if (c.position) out.push(`    Position / Title: ${c.position}`);
+    if (c.email)    out.push(`    Email:           ${c.email}`);
+    if (c.phone)    out.push(`    Phone:           ${c.phone}`);
+    const cc = yesNoLabel(c.invoiceCc);
+    if (cc)         out.push(`    Invoice CC?:     ${cc}`);
+  });
+
+  return out;
 }
 
 // ── Invoice amount + commission math ─────────────────────────────────
@@ -311,6 +447,9 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
     lines.push(`<p style="margin:0 0 12px 18px;">${nl2br(inv.notes.trim())}</p>`);
   }
 
+  // Client Invoice Information (only when the user has entered any of it).
+  lines.push(...buildClientInvoiceInfoHtml(inv));
+
   lines.push(
     '<p><strong>Eggers Executive Search</strong><br>',
     '<a href="https://www.eggersexecutivesearch.com" style="color:#1F4F8A;">www.eggersexecutivesearch.com</a></p>',
@@ -422,6 +561,9 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
   if (inv.notes && inv.notes.trim()) {
     lines.push('', 'NOTES:', `  ${inv.notes.trim()}`);
   }
+
+  // Client Invoice Information (only when the user has entered any of it).
+  lines.push(...buildClientInvoiceInfoText(inv));
 
   lines.push(
     '',
