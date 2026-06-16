@@ -81,6 +81,18 @@ function isWithinActiveWindow(iso?: string): boolean {
   return Date.now() - t <= ACTIVE_WINDOW_HOURS * 60 * 60 * 1000;
 }
 
+// Case-insensitive search across a placement's candidate, institution, and
+// role — used by the search bars in Loxo Placements and Historical Data.
+function placementMatches(
+  q: string,
+  p: { candidateName?: string; institutionName?: string; jobTitle?: string },
+): boolean {
+  const needle = q.trim().toLowerCase();
+  if (!needle) return true;
+  return [p.candidateName, p.institutionName, p.jobTitle]
+    .some((f) => (f || '').toLowerCase().includes(needle));
+}
+
 // What the delete-confirmation modal is acting on
 interface DeleteTarget {
   kind:     'upload' | 'onedrive' | 'loxo';
@@ -1738,6 +1750,15 @@ function SidebarPanel(p: SidebarPanelProps) {
   const [deletedOpen, setDeletedOpen] = useState(false);
   // ── Historical Data section (collapsed by default, lazy-loaded) ──
   const [historicalOpen, setHistoricalOpen] = useState(false);
+  // ── Search queries (candidate / institution / role) ─────────────
+  const [loxoQuery, setLoxoQuery] = useState('');
+  const [histQuery, setHistQuery] = useState('');
+  const filteredUnsent = loxoQuery.trim()
+    ? unsentPlacements.filter((pl) => placementMatches(loxoQuery, pl))
+    : unsentPlacements;
+  const filteredHistorical = histQuery.trim()
+    ? visibleHistorical.filter((pl) => placementMatches(histQuery, pl))
+    : visibleHistorical;
   const deletedOneDriveIds = useMemo(
     () => new Set(p.deletedOneDrive.map((e) => e.id)),
     [p.deletedOneDrive]
@@ -1811,6 +1832,24 @@ function SidebarPanel(p: SidebarPanelProps) {
         </span>
       </div>
 
+      {/* Search candidates / institutions in the active list */}
+      {(unsentPlacements.length > 0 || loxoQuery) && (
+        <div className="px-[14px] pb-2 flex-shrink-0">
+          <div className="relative">
+            <input
+              type="text" value={loxoQuery}
+              onChange={(e) => setLoxoQuery(e.target.value)}
+              placeholder="Search placements…"
+              className="w-full pl-7 pr-6 py-[6px] text-[11px] rounded-md border border-[var(--border)] bg-white focus:outline-none focus:border-[var(--blue)]" />
+            <svg className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--gray)]" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
+            {loxoQuery && (
+              <button type="button" onClick={() => setLoxoQuery('')} title="Clear"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--gray)] hover:text-[var(--text)] text-[12px] leading-none">✕</button>
+            )}
+          </div>
+        </div>
+      )}
+
       {p.loxoPlacementsLoading && p.loxoPlacements.length === 0 && (
         <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading placements…</p>
       )}
@@ -1824,8 +1863,13 @@ function SidebarPanel(p: SidebarPanelProps) {
             : 'No placements found in Loxo.'}
         </p>
       )}
+      {!p.loxoPlacementsLoading && unsentPlacements.length > 0 && filteredUnsent.length === 0 && loxoQuery && (
+        <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">
+          No active placements match “{loxoQuery.trim()}”. If it was already approved, check Historical Data below.
+        </p>
+      )}
 
-      {unsentPlacements.map((placement) => {
+      {filteredUnsent.map((placement) => {
         const isActive  = placement.id === p.activeLoxoPlacementId;
         const draft     = p.draftsByPlacementId.get(placement.id);
         const isLoading = p.loadingLoxoDetail && isActive;
@@ -1857,7 +1901,7 @@ function SidebarPanel(p: SidebarPanelProps) {
                 <div className="flex items-center gap-2 mt-[2px]">
                   {placement.startDate && (
                     <span className="text-[9px] text-[var(--gray)]">
-                      Start: {new Date(placement.startDate).toLocaleDateString()}
+                      Start: {formatDate(placement.startDate)}
                     </span>
                   )}
                   {placement.salary > 0 && (
@@ -1972,11 +2016,29 @@ function SidebarPanel(p: SidebarPanelProps) {
             <span className="text-[9px] text-[var(--gray)]">{HISTORICAL_YEAR}</span>
           </div>
           {p.historicalLoaded && (
-            <span className="text-[10px] text-[var(--gray)]">{visibleHistorical.length}</span>
+            <span className="text-[10px] text-[var(--gray)]">
+              {histQuery.trim() ? `${filteredHistorical.length}/${visibleHistorical.length}` : visibleHistorical.length}
+            </span>
           )}
         </button>
         {historicalOpen && (
           <>
+            {p.historicalLoaded && !p.historicalLoading && (visibleHistorical.length > 0 || histQuery) && (
+              <div className="px-[14px] pb-2 flex-shrink-0">
+                <div className="relative">
+                  <input
+                    type="text" value={histQuery}
+                    onChange={(e) => setHistQuery(e.target.value)}
+                    placeholder="Search historical…"
+                    className="w-full pl-7 pr-6 py-[6px] text-[11px] rounded-md border border-[var(--border)] bg-white focus:outline-none focus:border-[var(--blue)]" />
+                  <svg className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--gray)]" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
+                  {histQuery && (
+                    <button type="button" onClick={() => setHistQuery('')} title="Clear"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--gray)] hover:text-[var(--text)] text-[12px] leading-none">✕</button>
+                  )}
+                </div>
+              </div>
+            )}
             {p.historicalLoading && (
               <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">Loading {HISTORICAL_YEAR} placements…</p>
             )}
@@ -1986,7 +2048,10 @@ function SidebarPanel(p: SidebarPanelProps) {
             {p.historicalLoaded && !p.historicalLoading && visibleHistorical.length === 0 && (
               <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements recorded in {HISTORICAL_YEAR}.</p>
             )}
-            {visibleHistorical.map((placement) => {
+            {p.historicalLoaded && !p.historicalLoading && visibleHistorical.length > 0 && filteredHistorical.length === 0 && histQuery && (
+              <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No historical placements match “{histQuery.trim()}”.</p>
+            )}
+            {filteredHistorical.map((placement) => {
               const isActive  = placement.id === p.activeLoxoPlacementId;
               const isLoading = p.loadingLoxoDetail && isActive;
               const draft     = p.draftsByPlacementId.get(placement.id);
@@ -2022,7 +2087,7 @@ function SidebarPanel(p: SidebarPanelProps) {
                     <div className="flex items-center gap-2 mt-[2px]">
                       {placement.startDate && (
                         <span className="text-[9px] text-[var(--gray)]">
-                          Start: {new Date(placement.startDate).toLocaleDateString()}
+                          Start: {formatDate(placement.startDate)}
                         </span>
                       )}
                       {placement.salary > 0 && (
