@@ -433,6 +433,10 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
   }
   lines.push('</table>');
 
+  // Client Invoice Information (only when the user has entered any of it) —
+  // shown before the total so it reads as part of the billing detail.
+  lines.push(...buildClientInvoiceInfoHtml(inv));
+
   const invoiceAmount = getInvoiceAmount(inv);
 
   lines.push(
@@ -446,9 +450,6 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
     lines.push('<p style="margin:14px 0 4px 0;"><strong>NOTES:</strong></p>');
     lines.push(`<p style="margin:0 0 12px 18px;">${nl2br(inv.notes.trim())}</p>`);
   }
-
-  // Client Invoice Information (only when the user has entered any of it).
-  lines.push(...buildClientInvoiceInfoHtml(inv));
 
   lines.push(
     '<p><strong>Eggers Executive Search</strong><br>',
@@ -551,6 +552,10 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
 
   const invoiceAmount = getInvoiceAmount(inv);
 
+  // Client Invoice Information (only when the user has entered any of it) —
+  // shown before the total so it reads as part of the billing detail.
+  lines.push(...buildClientInvoiceInfoText(inv));
+
   lines.push(
     '',
     '═══════════════════════════════════════',
@@ -561,9 +566,6 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
   if (inv.notes && inv.notes.trim()) {
     lines.push('', 'NOTES:', `  ${inv.notes.trim()}`);
   }
-
-  // Client Invoice Information (only when the user has entered any of it).
-  lines.push(...buildClientInvoiceInfoText(inv));
 
   lines.push(
     '',
