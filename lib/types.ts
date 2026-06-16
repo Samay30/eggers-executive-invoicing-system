@@ -40,6 +40,64 @@ export interface APContact {
   phone:    string;
 }
 
+// ── Client Invoice Information (manual entry) ────────────────────────
+// A self-contained, manually-filled section that mirrors the "Client
+// Invoice Information" form in the placement email (see screenshots).
+// It is intentionally separate from the extracted apContact / headquarters
+// / hiringOfficials fields so that adding it can never affect invoice
+// generation, the tracker, or the email body — it is purely supplemental
+// data the user types in.
+
+export type YesNo = 'yes' | 'no' | '';
+
+// A single Hiring Official / HR Contact row from the form.
+export interface ClientInvoiceContact {
+  name:      string;
+  position:  string;   // Position / Title
+  email:     string;
+  phone:     string;
+  invoiceCc: YesNo;    // "Invoice CC?"
+}
+
+export interface ClientInvoiceInfo {
+  // "1st Placement with Client?"  Yes → fill Bank HQ & AP/Billing below.
+  firstPlacementWithClient: YesNo;
+
+  // IF YES — Bank Headquarters
+  bankHeadquarters: {
+    bankName: string;
+    address:  string;  // Street, City, State, ZIP
+  };
+
+  // IF YES — Accounts Payable / Billing Contact
+  apBillingContact: {
+    name:    string;
+    address: string;   // Street, City, State, ZIP
+    phone:   string;
+    email:   string;
+  };
+
+  // Hiring Official / HR Contacts 1–3 (exactly 3 rows, as in the form).
+  hiringContacts: ClientInvoiceContact[];
+}
+
+export function emptyClientInvoiceContact(): ClientInvoiceContact {
+  return { name: '', position: '', email: '', phone: '', invoiceCc: '' };
+}
+
+export function emptyClientInvoiceInfo(): ClientInvoiceInfo {
+  return {
+    firstPlacementWithClient: '',
+    bankHeadquarters: { bankName: '', address: '' },
+    apBillingContact: { name: '', address: '', phone: '', email: '' },
+    hiringContacts: [
+      emptyClientInvoiceContact(),
+      emptyClientInvoiceContact(),
+      emptyClientInvoiceContact(),
+    ],
+  };
+}
+
 // ── Compensation ─────────────────────────────────────────────────────
 // Two completely different shapes depending on contractType.
 
@@ -110,6 +168,10 @@ export interface PlacementInvoice {
 
   // Section 5 — Notes
   notes: string;
+
+  // Client Invoice Information — manually entered by the user (optional).
+  // Supplemental only; not used by invoice generation or the tracker.
+  clientInvoiceInfo?: ClientInvoiceInfo;
 
   // Raw data for the Raw Data tab / debugging
   raw: string[][];
@@ -195,6 +257,7 @@ export function emptyInvoice(): PlacementInvoice {
     },
 
     notes: '',
+    clientInvoiceInfo: emptyClientInvoiceInfo(),
     raw:   [],
   };
 }

@@ -6,7 +6,7 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as XLSX from 'xlsx';
-import { PlacementInvoice, RecruiterCommission, emptyInvoice } from '@/lib/types';
+import { PlacementInvoice, RecruiterCommission, emptyInvoice, ClientInvoiceInfo, ClientInvoiceContact, emptyClientInvoiceInfo, YesNo } from '@/lib/types';
 import { OneDriveFile } from '@/lib/graph';
 import { extractFromWorkbook } from '@/lib/extractor';
 import {
@@ -61,6 +61,24 @@ const MIN_PLACEMENT_AGE_DAYS = (() => {
 function isAgedEnough(iso?: string): boolean {
   if (!iso) return true;
   return Date.now() - new Date(iso).getTime() >= MIN_PLACEMENT_AGE_DAYS * 24 * 60 * 60 * 1000;
+}
+
+// ── Loxo Placements tracking window ───────────────────────────────────
+// The active "Loxo Placements" list tracks new placements made in the last
+// 24 hours. A captured placement then stays in the list until its invoice
+// is approved (even once it ages past 24h) — at which point it drops out of
+// the active list and shows under Historical Data instead. Override the
+// window with NEXT_PUBLIC_PLACEMENT_ACTIVE_WINDOW_HOURS.
+const ACTIVE_WINDOW_HOURS = (() => {
+  const v = Number(process.env.NEXT_PUBLIC_PLACEMENT_ACTIVE_WINDOW_HOURS);
+  return Number.isFinite(v) && v > 0 ? v : 24;
+})();
+function isWithinActiveWindow(iso?: string): boolean {
+  // No created date → treat as new so a fresh placement is never dropped.
+  if (!iso) return true;
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return true;
+  return Date.now() - t <= ACTIVE_WINDOW_HOURS * 60 * 60 * 1000;
 }
 
 // What the delete-confirmation modal is acting on
@@ -383,6 +401,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   }, []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Deep-link (?placement=<id>) from Adrian's "new placement" email — handled once.
+  const deepLinkHandled = useRef(false);
 
   // ── Persist local invoices ────────────────────────────────────────
   const [hydrated, setHydrated] = useState(false);
@@ -897,10 +917,43 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   }, [showToast]);
 
   // ── Compensation edits (salary / fee% / payments) ─────────────────
+  // Deep link from Adrian's "new placement" notification email:
+  // /invoices?placement=<id> selects that placement and scrolls the Loxo
+  // Placements section into view, once the placements list has loaded.
+  useEffect(() => {
+    if (deepLinkHandled.current) return;
+    if (typeof window === 'undefined') return;
+    const pidStr = new URLSearchParams(window.location.search).get('placement');
+    if (!pidStr) { deepLinkHandled.current = true; return; }
+    const pid = Number(pidStr);
+    if (!Number.isFinite(pid)) { deepLinkHandled.current = true; return; }
+    const target = loxoPlacements.find((pl) => pl.id === pid);
+    if (!target) return; // wait for placements to load, then retry
+    deepLinkHandled.current = true;
+    handleLoxoPlacementSelect(target);
+    setTimeout(() => {
+      document.getElementById('loxo-placements')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 100);
+  }, [loxoPlacements, handleLoxoPlacementSelect]);
+
   const handleCompChange = useCallback((updated: PlacementInvoice) => {
     userHasEdited.current = false; // regenerate the preview from data
     setActiveInvoice(updated);
     setInvoices((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+  }, []);
+
+  // Manual "Client Invoice Information" edits. This data is supplemental and
+  // is NOT used to build the invoice email, so we don't reset userHasEdited
+  // or touch the preview HTML — we just persist it onto the active invoice
+  // (and the local uploads list, where applicable; Loxo drafts persist it on
+  // submit alongside the rest of invoiceData).
+  const handleClientInvoiceInfoChange = useCallback((info: ClientInvoiceInfo) => {
+    setActiveInvoice((prev) => {
+      if (!prev) return prev;
+      const updated = { ...prev, clientInvoiceInfo: info };
+      setInvoices((list) => list.map((i) => (i.id === updated.id ? updated : i)));
+      return updated;
+    });
   }, []);
 
   // ── Delete (soft) + restore ───────────────────────────────────────
@@ -1270,6 +1323,11 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                   invoiceAmount={getInvoiceAmount(activeInvoice)}
                 />
               </div>
+              <ClientInvoiceInfoSection
+                value={activeInvoice.clientInvoiceInfo}
+                onChange={handleClientInvoiceInfoChange}
+                readOnly={invoiceStatus === 'approved' && !resendMode}
+              />
               {isApprover ? (
                 <ApprovePanel invoice={activeInvoice} email={email} sending={sending} onApprove={handleApprove}
                   resendMode={resendMode}
@@ -1316,7 +1374,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             </div>
             <div className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md bg-[var(--blue-lt)] border border-[var(--border)]">
               <span className="text-[14px] mt-[1px]">📅</span>
-              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to Jason&apos;s Outlook for the candidate&apos;s start date at 8:00 AM.</div>
+              <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to all recipients for the candidate&apos;s start date at 8:00 AM.</div>
             </div>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setModalOpen(false)}
@@ -1362,6 +1420,159 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   );
 }
 
+// ── Client Invoice Information (manual entry) ─────────────────────────
+// Compact, condensed-by-default section the user fills in by hand. Mirrors
+// the "Client Invoice Information" form. Supplemental data only — it does
+// not affect the invoice email or tracker.
+//
+// NOTE: the field/contact subcomponents are defined at MODULE level (not
+// inside ClientInvoiceInfoSection) so their identity is stable across
+// renders — otherwise each keystroke would remount the input and drop focus.
+const CII_INPUT =
+  'w-full border border-[var(--border)] rounded-md px-2 py-[5px] text-[12px] text-[var(--text)] outline-none focus:border-[var(--blue)] disabled:bg-[var(--bg)] disabled:text-[var(--gray-dk)]';
+const CII_LABEL = 'block text-[9px] font-semibold uppercase tracking-[.06em] text-[var(--gray)] mb-[3px]';
+
+function CIIField({ label, value, onChange, readOnly, type = 'text' }: {
+  label: string; value: string; onChange: (v: string) => void; readOnly?: boolean; type?: string;
+}) {
+  return (
+    <div>
+      <label className={CII_LABEL}>{label}</label>
+      <input type={type} value={value} disabled={readOnly}
+        onChange={(e) => onChange(e.target.value)} className={CII_INPUT} />
+    </div>
+  );
+}
+
+function CIIYesNo({ value, onChange, readOnly }: {
+  value: YesNo; onChange: (v: YesNo) => void; readOnly?: boolean;
+}) {
+  return (
+    <div className="flex items-center gap-3">
+      {(['yes', 'no'] as const).map((opt) => (
+        <label key={opt} className={`flex items-center gap-1 text-[11px] ${readOnly ? 'opacity-70' : 'cursor-pointer'}`}>
+          <input type="radio" disabled={readOnly} checked={value === opt}
+            onChange={() => onChange(opt)} className="accent-[var(--blue)]" />
+          <span className="capitalize">{opt}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function CIIContactBlock({ title, contact, onChange, readOnly }: {
+  title: string; contact: ClientInvoiceContact;
+  onChange: (next: Partial<ClientInvoiceContact>) => void; readOnly?: boolean;
+}) {
+  return (
+    <div className="rounded-md border border-[var(--border)] p-2 space-y-2">
+      <div className="text-[10px] font-semibold text-[var(--text)]">{title}</div>
+      <CIIField label="Name" value={contact.name} readOnly={readOnly} onChange={(v) => onChange({ name: v })} />
+      <CIIField label="Position / Title" value={contact.position} readOnly={readOnly} onChange={(v) => onChange({ position: v })} />
+      <CIIField label="Email" type="email" value={contact.email} readOnly={readOnly} onChange={(v) => onChange({ email: v })} />
+      <CIIField label="Phone" type="tel" value={contact.phone} readOnly={readOnly} onChange={(v) => onChange({ phone: v })} />
+      <div>
+        <label className={CII_LABEL}>Invoice CC?</label>
+        <CIIYesNo value={contact.invoiceCc} readOnly={readOnly} onChange={(v) => onChange({ invoiceCc: v })} />
+      </div>
+    </div>
+  );
+}
+
+function ClientInvoiceInfoSection({ value, onChange, readOnly }: {
+  value?: ClientInvoiceInfo;
+  onChange: (info: ClientInvoiceInfo) => void;
+  readOnly?: boolean;
+}) {
+  const info = value ?? emptyClientInvoiceInfo();
+  const [open, setOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  function patch(next: Partial<ClientInvoiceInfo>) {
+    onChange({ ...info, ...next });
+  }
+  function patchContact(idx: number, next: Partial<ClientInvoiceContact>) {
+    onChange({
+      ...info,
+      hiringContacts: info.hiringContacts.map((c, i) => (i === idx ? { ...c, ...next } : c)),
+    });
+  }
+
+  return (
+    <div className="border-b border-[var(--border)]">
+      <button type="button" onClick={() => setOpen((v) => !v)}
+        className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-[var(--bg)]">
+        <div className="flex items-center gap-1">
+          <span className={`text-[9px] text-[var(--gray)] transition-transform ${open ? 'rotate-90' : ''}`}>▶</span>
+          <span className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">Client Invoice Information</span>
+        </div>
+        <span className="text-[9px] text-[var(--gray)]">{open ? 'Hide' : 'Add'}</span>
+      </button>
+
+      {open && (
+        <div className="px-4 pb-4 space-y-3">
+          {/* 1st Placement with Client? */}
+          <div>
+            <label className={CII_LABEL}>1st Placement with Client?</label>
+            <CIIYesNo value={info.firstPlacementWithClient} readOnly={readOnly}
+              onChange={(v) => patch({ firstPlacementWithClient: v })} />
+            <p className="text-[9px] text-[var(--gray)] mt-1 leading-relaxed">
+              Yes: complete Bank HQ &amp; AP/Billing in additional info. No: complete Hiring Official / HR Contacts.
+            </p>
+          </div>
+
+          {/* Condensed default: primary hiring / HR contact */}
+          <CIIContactBlock title="Hiring Official / HR Contact 1"
+            contact={info.hiringContacts[0]} readOnly={readOnly}
+            onChange={(n) => patchContact(0, n)} />
+
+          {/* Progressive disclosure for the rest */}
+          {!expanded ? (
+            <button type="button" onClick={() => setExpanded(true)}
+              className="text-[11px] text-[var(--blue)] hover:underline">
+              + Add additional invoice information
+            </button>
+          ) : (
+            <div className="space-y-3">
+              <div className="rounded-md border border-[var(--border)] p-2 space-y-2">
+                <div className="text-[10px] font-semibold text-[var(--text)]">Bank Headquarters</div>
+                <CIIField label="Bank Name" value={info.bankHeadquarters.bankName} readOnly={readOnly}
+                  onChange={(v) => patch({ bankHeadquarters: { ...info.bankHeadquarters, bankName: v } })} />
+                <CIIField label="Address (Street, City, State, ZIP)" value={info.bankHeadquarters.address} readOnly={readOnly}
+                  onChange={(v) => patch({ bankHeadquarters: { ...info.bankHeadquarters, address: v } })} />
+              </div>
+
+              <div className="rounded-md border border-[var(--border)] p-2 space-y-2">
+                <div className="text-[10px] font-semibold text-[var(--text)]">Accounts Payable / Billing Contact</div>
+                <CIIField label="Name" value={info.apBillingContact.name} readOnly={readOnly}
+                  onChange={(v) => patch({ apBillingContact: { ...info.apBillingContact, name: v } })} />
+                <CIIField label="Address (Street, City, State, ZIP)" value={info.apBillingContact.address} readOnly={readOnly}
+                  onChange={(v) => patch({ apBillingContact: { ...info.apBillingContact, address: v } })} />
+                <CIIField label="Phone" type="tel" value={info.apBillingContact.phone} readOnly={readOnly}
+                  onChange={(v) => patch({ apBillingContact: { ...info.apBillingContact, phone: v } })} />
+                <CIIField label="Email" type="email" value={info.apBillingContact.email} readOnly={readOnly}
+                  onChange={(v) => patch({ apBillingContact: { ...info.apBillingContact, email: v } })} />
+              </div>
+
+              <CIIContactBlock title="Hiring Official / HR Contact 2"
+                contact={info.hiringContacts[1]} readOnly={readOnly}
+                onChange={(n) => patchContact(1, n)} />
+              <CIIContactBlock title="Hiring Official / HR Contact 3"
+                contact={info.hiringContacts[2]} readOnly={readOnly}
+                onChange={(n) => patchContact(2, n)} />
+
+              <button type="button" onClick={() => setExpanded(false)}
+                className="text-[11px] text-[var(--gray)] hover:underline">
+                − Hide additional invoice information
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Sidebar ───────────────────────────────────────────────────────────
 interface SidebarPanelProps {
   oneDriveFiles: OneDriveFile[]; oneDriveLoading: boolean; oneDriveError: string | null;
@@ -1397,16 +1608,30 @@ interface SidebarPanelProps {
 
 function SidebarPanel(p: SidebarPanelProps) {
   const pendingDraftCount = p.loxoDrafts.filter((d) => d.status === 'pending' && !d.deleted && isAgedEnough(d.createdAt)).length;
-  // Only show placements where the invoice hasn't been sent yet and the
-  // draft wasn't deleted (deleted ones live in the Deleted section below)
+  // The active "Loxo Placements" list tracks NEW placements from the last
+  // 24 hours, and keeps any placement that has an in-progress (pending or
+  // submitted) draft until its invoice is approved. Once approved it drops
+  // out here and is shown under Historical Data instead.
   const unsentPlacements = p.loxoPlacements.filter((placement) => {
     const draft = p.draftsByPlacementId.get(placement.id);
     if (draft?.deleted) return false;
     // Candidate pulled out of the placement in Loxo — drop from the active
     // list (its draft, if any, is moved to Deleted by the removal sync).
     if (placement.hiredStatus === 'not_hired') return false;
-    return draft?.status !== 'approved';
+    // Approved → it has been invoiced/sent → belongs in Historical Data.
+    if (draft?.status === 'approved') return false;
+    // Still in progress (pending/submitted) → keep it here until approved,
+    // regardless of age. Otherwise only surface it while it's new (<24h).
+    const hasActiveDraft = draft?.status === 'pending' || draft?.status === 'submitted';
+    return hasActiveDraft || isWithinActiveWindow(placement.createdAt);
   });
+  // IDs currently shown in the active list — used to keep these same
+  // placements OUT of Historical Data until they're approved.
+  const activePlacementIds = new Set(unsentPlacements.map((pl) => pl.id));
+  // Historical Data = approved placements + genuinely old records. A new,
+  // un-approved placement that's still in the active list above is hidden
+  // here until it's approved, so it doesn't appear in two places at once.
+  const visibleHistorical = p.historicalPlacements.filter((pl) => !activePlacementIds.has(pl.id));
   const hasMore = p.loxoPage !== null;
 
   // ── Deleted section data (collapsed by default) ─────────────────
@@ -1461,8 +1686,8 @@ function SidebarPanel(p: SidebarPanelProps) {
   return (
     <div className="border-r border-[var(--border)] bg-white overflow-y-auto flex flex-col h-full text-left">
 
-      {/* ── Loxo Placements (historical) ─────────────────────────── */}
-      <div className="px-[14px] pt-3 pb-2 flex items-center justify-between flex-shrink-0">
+      {/* ── Loxo Placements (new, last 24h — kept until approved) ─── */}
+      <div id="loxo-placements" className="px-[14px] pt-3 pb-1 flex items-center justify-between flex-shrink-0 scroll-mt-2">
         <div className="flex items-center gap-1">
           <div className="text-[10px] font-semibold uppercase tracking-[.08em] text-[var(--gray-dk)]">Loxo Placements</div>
           {pendingDraftCount > 0 && (
@@ -1473,6 +1698,17 @@ function SidebarPanel(p: SidebarPanelProps) {
         </div>
         <button type="button" onClick={p.onLoxoPlacementsRefresh}
           className="text-[10px] text-[var(--blue)] hover:underline">Refresh</button>
+      </div>
+      {/* Status legend: distinguish pending vs sent at a glance */}
+      <div className="px-[14px] pb-2 flex items-center gap-3 flex-shrink-0">
+        <span className="flex items-center gap-1 text-[9px] text-[var(--gray-dk)]">
+          <span className="w-[12px] h-[12px] rounded-full bg-[#FFF8E1] text-[#F57F17] text-[8px] font-bold flex items-center justify-center leading-none">✓</span>
+          Pending
+        </span>
+        <span className="flex items-center gap-1 text-[9px] text-[var(--gray-dk)]">
+          <span className="w-[12px] h-[12px] rounded-full bg-[var(--green-lt)] text-[var(--green)] text-[8px] font-bold flex items-center justify-center leading-none">✓</span>
+          Sent
+        </span>
       </div>
 
       {p.loxoPlacementsLoading && p.loxoPlacements.length === 0 && (
@@ -1502,14 +1738,14 @@ function SidebarPanel(p: SidebarPanelProps) {
             <button type="button" onClick={() => p.onLoxoPlacementSelect(placement)}
               disabled={p.loadingLoxoDetail}
               className="flex items-start gap-[9px] flex-1 min-w-0 text-left disabled:opacity-60">
-              {/* Status indicator */}
-              <div className={`flex-shrink-0 mt-[3px] w-[14px] h-[14px] rounded-full flex items-center justify-center text-[8px]
+              {/* Status indicator: green check = sent (approved), yellow check = pending */}
+              <div className={`flex-shrink-0 mt-[3px] w-[14px] h-[14px] rounded-full flex items-center justify-center text-[9px] font-bold leading-none
                 ${isLoading            ? 'bg-[var(--border)] animate-pulse'
-                : status === 'approved' ? 'bg-[var(--green-lt)]'
-                : status === 'submitted'? 'bg-[#FFF3E0]'
-                : status === 'pending'  ? 'bg-[#FFF8E1]'
+                : status === 'approved' ? 'bg-[var(--green-lt)] text-[var(--green)]'
+                : status === 'submitted'? 'bg-[#FFF3E0] text-[#E65100]'
+                : status === 'pending'  ? 'bg-[#FFF8E1] text-[#F57F17]'
                 : 'bg-[var(--bg)] border border-[var(--border)]'}`}>
-                {!isLoading && (status === 'approved' ? '✓' : status === 'submitted' ? '→' : status === 'pending' ? '●' : '')}
+                {!isLoading && (status === 'approved' ? '✓' : status === 'submitted' ? '→' : status === 'pending' ? '✓' : '')}
               </div>
               <div className="flex-1 min-w-0">
                 <div className="text-[11px] font-semibold text-[var(--text)] truncate">
@@ -1636,7 +1872,7 @@ function SidebarPanel(p: SidebarPanelProps) {
             <span className="text-[9px] text-[var(--gray)]">{HISTORICAL_YEAR}</span>
           </div>
           {p.historicalLoaded && (
-            <span className="text-[10px] text-[var(--gray)]">{p.historicalPlacements.length}</span>
+            <span className="text-[10px] text-[var(--gray)]">{visibleHistorical.length}</span>
           )}
         </button>
         {historicalOpen && (
@@ -1647,10 +1883,10 @@ function SidebarPanel(p: SidebarPanelProps) {
             {p.historicalError && (
               <p className="px-[14px] pb-2 text-[11px] text-[var(--red)] leading-relaxed">{p.historicalError}</p>
             )}
-            {p.historicalLoaded && !p.historicalLoading && p.historicalPlacements.length === 0 && (
+            {p.historicalLoaded && !p.historicalLoading && visibleHistorical.length === 0 && (
               <p className="px-[14px] pb-2 text-[11px] text-[var(--gray)]">No placements recorded in {HISTORICAL_YEAR}.</p>
             )}
-            {p.historicalPlacements.map((placement) => {
+            {visibleHistorical.map((placement) => {
               const isActive  = placement.id === p.activeLoxoPlacementId;
               const isLoading = p.loadingLoxoDetail && isActive;
               return (

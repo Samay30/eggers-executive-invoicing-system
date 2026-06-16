@@ -80,7 +80,9 @@ async function verifyToken(token: string, secret: string): Promise<{ valid: bool
 
 function redirectToLogin(request: NextRequest) {
   const url = new URL('/login', request.url);
-  url.searchParams.set('from', request.nextUrl.pathname);
+  // Preserve the full path + query so deep links (e.g. /invoices?placement=123)
+  // survive the sign-in round-trip.
+  url.searchParams.set('from', request.nextUrl.pathname + request.nextUrl.search);
 
   const res = NextResponse.redirect(url);
   res.cookies.set(SESSION_COOKIE, '', {

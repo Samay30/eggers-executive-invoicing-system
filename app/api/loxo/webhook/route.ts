@@ -12,9 +12,54 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getPlacement, getJob, getPerson, getCompany } from '@/lib/loxo';
 import { mapLoxoToInvoice } from '@/lib/loxoMapper';
 import { readLoxoDrafts, writeLoxoDrafts } from '@/lib/graph';
+import { sendMail } from '@/lib/mailer';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+// Who gets the "new placement" notification, and the base URL used to build
+// the deep link back into the portal's Loxo Placements section.
+const NOTIFY_TO = (process.env.PLACEMENT_NOTIFY_TO || 'adrianr@eggersesearch.com').trim();
+const APP_URL   = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').trim();
+
+function esc(s: string): string {
+  return String(s || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Email Adrian when a new placement lands, with a link straight to the
+// Loxo Placements section (and the specific placement, when authenticated).
+async function notifyNewPlacement(args: {
+  placementId: number;
+  candidate:   string;
+  institution: string;
+}): Promise<void> {
+  const deepLink = APP_URL
+    ? `${APP_URL.replace(/\/$/, '')}/invoices?placement=${args.placementId}#loxo-placements`
+    : '';
+  const candidate   = args.candidate   || `Placement #${args.placementId}`;
+  const institution = args.institution || 'a client bank';
+
+  const html =
+    `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;">` +
+    `<p>Hi Adrian,</p>` +
+    `<p>A new placement has been made and is ready in <strong>Loxo Placements</strong>.</p>` +
+    `<table cellpadding="3">` +
+    `<tr><td style="color:#666;padding-right:14px;">Candidate:</td><td><strong>${esc(candidate)}</strong></td></tr>` +
+    `<tr><td style="color:#666;">Institution:</td><td>${esc(institution)}</td></tr>` +
+    `</table>` +
+    (deepLink
+      ? `<p><a href="${esc(deepLink)}" style="display:inline-block;padding:9px 18px;background:#1F4F8A;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;font-size:13px;">View in Loxo Placements →</a></p>`
+      : `<p>Open the Invoice Portal and check the Loxo Placements section to review it.</p>`) +
+    `</div>`;
+
+  await sendMail({
+    to:      NOTIFY_TO,
+    subject: `New Loxo placement — ${candidate}`,
+    html,
+  });
+}
 
 function verifySecret(req: NextRequest): boolean {
   const secret = process.env.LOXO_WEBHOOK_SECRET;
@@ -103,6 +148,21 @@ export async function POST(request: NextRequest) {
     await writeLoxoDrafts([...deduped, draft]);
 
     console.log('[loxo/webhook] draft saved for placement', placementId);
+
+    // Notify Adrian that a new placement is ready to review. Email failures
+    // must NOT fail the webhook — Loxo would otherwise retry endlessly.
+    try {
+      await notifyNewPlacement({
+        placementId,
+        candidate:   draft.candidateFullName,
+        institution: draft.institutionName,
+      });
+      console.log('[loxo/webhook] notification sent for placement', placementId);
+    } catch (notifyErr) {
+      const m = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
+      console.error('[loxo/webhook] notification failed (continuing):', m);
+    }
+
     return NextResponse.json({ ok: true, placementId });
 
   } catch (err) {
