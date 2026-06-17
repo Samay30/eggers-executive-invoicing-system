@@ -39,3 +39,16 @@ export const USERS: User[] = [
 export function getUserByUsername(username: string): User | undefined {
   return USERS.find((u) => u.username.toLowerCase() === username.toLowerCase());
 }
+
+export function getUserByEmail(email: string): User | undefined {
+  return USERS.find((u) => u.email.toLowerCase() === email.toLowerCase());
+}
+
+/**
+ * Look a user up by either their username or their email address.
+ * Used by the "forgot password" flow, where the person may type either.
+ */
+export function getUserByIdentifier(identifier: string): User | undefined {
+  const id = identifier.trim().toLowerCase();
+  return getUserByUsername(id) || getUserByEmail(id);
+}

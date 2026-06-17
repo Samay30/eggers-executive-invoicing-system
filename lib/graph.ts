@@ -753,3 +753,84 @@ export async function writeLoxoDrafts(drafts: unknown[]): Promise<void> {
   });
   if (!res.ok) { const e = await res.text(); throw new Error(`Failed to write loxo_drafts: ${e}`); }
 }
+// ── Auth credential overrides (JSON file in OneDrive/SharePoint) ──────
+// Password resets can't be written back to environment variables at
+// runtime, so any password the user sets through the portal is persisted
+// here instead:
+//   EES Placements/_log/auth_credentials.json
+//
+// Shape: { [username: string]: { passwordHash: string; updatedAt: string } }
+//
+// The login route reads this file first and falls back to the env-var hash
+// when a username has no override. SharePoint version history doubles as a
+// free backup if the file is ever corrupted.
+
+const AUTH_CREDENTIALS_FILE = 'auth_credentials.json';
+
+export interface StoredCredential {
+  passwordHash: string;
+  updatedAt:    string;
+}
+
+export type AuthCredentialStore = Record<string, StoredCredential>;
+
+function buildAuthCredentialsEndpoint(): string {
+  const path = `EES Placements/${LOG_FOLDER_NAME}/${AUTH_CREDENTIALS_FILE}`;
+  return `${buildDriveBaseEndpoint()}/root:/${encodeURI(path)}`;
+}
+
+/**
+ * Read the credential-override store.
+ * Returns {} if the file does not exist yet or cannot be parsed.
+ */
+export async function readAuthCredentials(): Promise<AuthCredentialStore> {
+  const token    = await getAccessToken();
+  const endpoint = `${buildAuthCredentialsEndpoint()}:/content`;
+
+  const res = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: 'no-store',
+  });
+
+  if (res.status === 404) return {};
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`Failed to read auth credentials: ${err}`);
+  }
+
+  const text = await res.text();
+  if (!text.trim()) return {};
+
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as AuthCredentialStore)
+      : {};
+  } catch (err) {
+    console.warn('[graph.readAuthCredentials] Could not parse credentials JSON:', err);
+    return {};
+  }
+}
+
+/**
+ * Overwrite the credential-override store.
+ * Creates the _log folder and file on first write.
+ */
+export async function writeAuthCredentials(store: AuthCredentialStore): Promise<void> {
+  const token    = await getAccessToken();
+  const endpoint = `${buildAuthCredentialsEndpoint()}:/content`;
+
+  const res = await fetch(endpoint, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(store, null, 2),
+  });
+
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`Failed to write auth credentials: ${err}`);
+  }
+}

@@ -7,10 +7,13 @@ const SESSION_COOKIE = 'ees_session';
 
 const PUBLIC_PATHS = [
   '/login',
+  '/forgot-password',
+  '/reset-password',
   '/api/auth/login',
   '/api/auth/logout',
   '/api/auth/reset-password',
   '/api/auth/verify-reset',
+  '/api/auth/recover-username',
   '/api/health',
   '/_next',
   '/favicon.ico',
