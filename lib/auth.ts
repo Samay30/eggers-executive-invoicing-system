@@ -161,11 +161,6 @@ export function getSession(): SessionPayload | null {
 }
 
 // ── Password reset tokens ─────────────────────────────────────────────
-// A reset token is bound to (a) the username and (b) a short fingerprint of
-// the user's CURRENT password hash. Because the fingerprint changes the
-// instant a new password is set, a reset link is effectively single-use:
-// once it has been used to change the password, the same link (and any other
-// outstanding link issued against the old password) stops verifying.
 
 const RESET_TOKEN_TTL = 60 * 15; // 15 minutes
 
@@ -175,26 +170,9 @@ function getResetSecret(): string {
   return secret;
 }
 
-/**
- * A short, non-reversible fingerprint of a stored password hash.
- * Used to bind reset tokens to the password they were issued against.
- */
-export function passwordHashFingerprint(storedHash: string): string {
-  return crypto.createHash('sha256').update(storedHash).digest('hex').slice(0, 16);
-}
-
-export interface ResetTokenData {
-  username: string;
-  fp: string;
-}
-
-export function createResetToken(username: string, currentHash: string): string {
+export function createResetToken(email: string): string {
   const now = Math.floor(Date.now() / 1000);
-  const payload = JSON.stringify({
-    username,
-    fp: passwordHashFingerprint(currentHash),
-    exp: now + RESET_TOKEN_TTL,
-  });
+  const payload = JSON.stringify({ email, exp: now + RESET_TOKEN_TTL });
   const payloadB64 = Buffer.from(payload).toString('base64url');
 
   const signature = crypto
@@ -205,12 +183,7 @@ export function createResetToken(username: string, currentHash: string): string 
   return `${payloadB64}.${signature}`;
 }
 
-/**
- * Verify a reset token's signature and expiry. Returns the username + the
- * password fingerprint it was issued against (the caller must confirm the
- * fingerprint still matches the user's current hash before honouring it).
- */
-export function verifyResetToken(token: string): ResetTokenData | null {
+export function verifyResetToken(token: string): string | null {
   try {
     const [payloadB64, signature] = token.split('.');
     if (!payloadB64 || !signature) return null;
@@ -228,40 +201,11 @@ export function verifyResetToken(token: string): ResetTokenData | null {
 
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     if (Math.floor(Date.now() / 1000) > payload.exp) return null;
-    if (!payload.username || !payload.fp) return null;
 
-    return { username: String(payload.username), fp: String(payload.fp) };
+    return payload.email as string;
   } catch {
     return null;
   }
-}
-
-// ── Password policy ───────────────────────────────────────────────────
-
-export const PASSWORD_MIN_LENGTH = 10;
-
-/**
- * Validate a candidate password against the portal's policy.
- * Returns null when valid, or a human-readable error message when not.
- */
-export function validatePasswordStrength(password: string, username?: string): string | null {
-  if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
-    return `Password must be at least ${PASSWORD_MIN_LENGTH} characters long.`;
-  }
-  if (password.length > 200) {
-    return 'Password is too long.';
-  }
-  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
-    return 'Password must contain at least one letter and one number.';
-  }
-  if (username && password.toLowerCase().includes(username.toLowerCase()) && username.length >= 3) {
-    return 'Password must not contain your username.';
-  }
-  const common = ['password', '1234567890', 'qwertyuiop', 'eggers1234', 'changeme123'];
-  if (common.includes(password.toLowerCase())) {
-    return 'That password is too common. Please choose something less predictable.';
-  }
-  return null;
 }
 
 // ── Rate limiting ────────────────────────────────────────────────────

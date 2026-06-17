@@ -10,7 +10,6 @@ export async function GET() {
   const checks = {
     // Auth
     auth_jwt_secret:          !!process.env.AUTH_JWT_SECRET,
-    auth_reset_secret:        !!process.env.AUTH_RESET_SECRET,
     auth_password_hash:       !!process.env.AUTH_PASSWORD_HASH,
     auth_aaron_hash:          !!process.env.AUTH_AARON_PASSWORD_HASH,
     auth_jason_hash:          !!process.env.AUTH_JASON_PASSWORD_HASH,

@@ -11,10 +11,6 @@ import {
   clearRateLimit,
 } from '@/lib/auth';
 import { getUserByUsername } from '@/lib/users';
-import { getEffectivePasswordHash } from '@/lib/credentials';
-
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
 
 export async function POST(request: NextRequest) {
   const ip =
@@ -44,15 +40,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Invalid username or password.' }, { status: 401 });
   }
 
-  let storedHash: string | null;
-  try {
-    storedHash = await getEffectivePasswordHash(user);
-  } catch (err) {
-    console.error('[auth/login] Could not resolve password hash:', err);
-    return NextResponse.json({ error: 'Server configuration error.' }, { status: 500 });
-  }
+  const storedHash = process.env[user.passwordHashEnvKey];
   if (!storedHash) {
-    console.error(`[auth/login] No password hash available for ${user.username}`);
+    console.error(`[auth/login] ${user.passwordHashEnvKey} is not configured`);
     return NextResponse.json({ error: 'Server configuration error.' }, { status: 500 });
   }
 

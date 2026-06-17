@@ -1362,10 +1362,6 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         </div>
         <div className="flex items-center gap-3">
           {activeInvoice && <StatusBadge status={invoiceStatus} />}
-          <a href="/account"
-            className="text-[12px] text-[var(--gray-dk)] hover:text-[var(--text)] px-3 py-1 rounded border border-[var(--border)] bg-white">
-            Account
-          </a>
           <button onClick={async () => { await fetch('/api/auth/logout', { method: 'POST' }); window.location.href = '/login'; }}
             className="text-[12px] text-[var(--gray-dk)] hover:text-[var(--text)] px-3 py-1 rounded border border-[var(--border)] bg-white">
             Sign out
