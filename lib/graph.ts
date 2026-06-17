@@ -467,6 +467,54 @@ export async function appendTrackerRow(
 // was deleted, or the correction changed the candidate name itself).
 const PRESERVE_ON_UPDATE = new Set(['pending/received', 'recruiter payment']);
 
+// ── Tolerant matching so we update an existing tracker row instead of
+// duplicating it, even when the existing row's text is formatted slightly
+// differently (extra spaces, commas, periods, "N.A.", or "Last, First").
+function normTrackerText(v: unknown): string {
+  return (v == null ? '' : String(v))
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]+/g, ' ') // drop punctuation: commas, periods, slashes…
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+// Names are compared as a sorted token set so "Kudron, Cade" === "Cade Kudron".
+function normTrackerName(v: unknown): string {
+  return normTrackerText(v).split(' ').filter(Boolean).sort().join(' ');
+}
+
+// Find the existing data-row index (0-based) for this candidate, or -1.
+//   1) exact-ish candidate + bank match, else
+//   2) if exactly ONE row has this candidate (bank text just differs), use it.
+// When several rows share the name and none match the bank, return -1 (append)
+// rather than risk overwriting a different placement.
+function matchTrackerRowIndex(
+  dataRows: unknown[][],
+  nameIdx: number | undefined,
+  bankIdx: number | undefined,
+  rawName: unknown,
+  rawBank: unknown,
+): number {
+  const wantName = normTrackerName(rawName);
+  const wantBank = normTrackerText(rawBank);
+  if (nameIdx == null || !wantName) return -1;
+
+  let strict = -1;
+  if (bankIdx != null && wantBank) {
+    for (let r = 0; r < dataRows.length; r++) {
+      if (normTrackerName(dataRows[r][nameIdx]) === wantName &&
+          normTrackerText(dataRows[r][bankIdx]) === wantBank) strict = r;
+    }
+    if (strict !== -1) return strict;
+  }
+
+  const byName: number[] = [];
+  for (let r = 0; r < dataRows.length; r++) {
+    if (normTrackerName(dataRows[r][nameIdx]) === wantName) byName.push(r);
+  }
+  return byName.length === 1 ? byName[0] : -1;
+}
+
+
 export async function upsertTrackerRow(
   values: (string | number | boolean | null)[],
   record: Record<string, string | number | boolean | null>,
@@ -518,7 +566,6 @@ export async function upsertTrackerRow(
   const headerIdx = new Map<string, number>();
   headers.forEach((h, i) => headerIdx.set(h.trim().toLowerCase(), i));
 
-  const norm = (v: unknown) => (v == null ? '' : String(v).trim().toLowerCase());
   const recGet = (header: string): string | number | boolean | null | undefined => {
     const k = header.trim().toLowerCase();
     for (const [rk, rv] of Object.entries(record)) {
@@ -529,25 +576,10 @@ export async function upsertTrackerRow(
 
   const nameIdx  = headerIdx.get('candidate name');
   const bankIdx  = headerIdx.get('bank info');
-  const wantName = norm(recGet('Candidate Name'));
-  const wantBank = norm(recGet('Bank Info'));
 
-  // Find the matching data row (last match wins if there are duplicates).
-  let matchRow = -1; // 1-based worksheet row number
-  if (nameIdx != null && wantName) {
-    for (let r = 1; r < grid.length; r++) {
-      const row    = grid[r] as unknown[];
-      const nameOk = norm(row[nameIdx]) === wantName;
-      const bankOk = bankIdx == null || !wantBank || norm(row[bankIdx]) === wantBank;
-      if (nameOk && bankOk) matchRow = firstRow + r;
-    }
-    if (matchRow === -1) {
-      // Retry on candidate name alone if the composite match found nothing.
-      for (let r = 1; r < grid.length; r++) {
-        if (norm((grid[r] as unknown[])[nameIdx]) === wantName) matchRow = firstRow + r;
-      }
-    }
-  }
+  // Tolerant match over the data rows (grid minus the header row).
+  const dataIdx  = matchTrackerRowIndex(grid.slice(1), nameIdx, bankIdx, recGet('Candidate Name'), recGet('Bank Info'));
+  const matchRow = dataIdx === -1 ? -1 : firstRow + 1 + dataIdx; // 1-based worksheet row
 
   if (matchRow === -1) {
     return appendTrackerRow(values, record);
@@ -616,7 +648,6 @@ async function upsertTrackerRowInTable(
     return appendTrackerRow([], record);
   }
 
-  const norm = (v: unknown) => (v == null ? '' : String(v).trim().toLowerCase());
   const headerIdx = new Map<string, number>();
   headers.forEach((h, i) => headerIdx.set(h.trim().toLowerCase(), i));
   const recGet = (header: string): string | number | boolean | null | undefined => {
@@ -629,25 +660,11 @@ async function upsertTrackerRowInTable(
 
   const nameIdx  = headerIdx.get('candidate name');
   const bankIdx  = headerIdx.get('bank info');
-  const wantName = norm(recGet('Candidate Name'));
-  const wantBank = norm(recGet('Bank Info'));
 
-  // Find the matching data row (last match wins on duplicates).
-  let matchIndex = -1; // 0-based within the data body
-  if (nameIdx != null && wantName) {
-    for (let r = 0; r < rows.length; r++) {
-      const nameOk = norm(rows[r][nameIdx]) === wantName;
-      const bankOk = bankIdx == null || !wantBank || norm(rows[r][bankIdx]) === wantBank;
-      if (nameOk && bankOk) matchIndex = r;
-    }
-    if (matchIndex === -1) {
-      for (let r = 0; r < rows.length; r++) {
-        if (norm(rows[r][nameIdx]) === wantName) matchIndex = r;
-      }
-    }
-  }
+  // Tolerant match (handles formatting differences); -1 → append a new row.
+  const matchIndex = matchTrackerRowIndex(rows, nameIdx, bankIdx, recGet('Candidate Name'), recGet('Bank Info'));
   if (matchIndex === -1) {
-    // No existing row for this candidate → append a fresh one.
+    // No existing row for this candidate + bank → append a fresh one.
     return appendTrackerRow([], record);
   }
 

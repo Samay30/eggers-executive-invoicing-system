@@ -1289,25 +1289,35 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         throw new Error(d.error || 'Calendar invite send failed');
       }
 
-      // Tracker — first send appends a new row; a resend UPDATES the existing
-      // row for this candidate (correcting it) instead of adding a duplicate.
+      // Tracker — ALWAYS find-or-update the candidate's row instead of blindly
+      // appending. The first send finds no match and appends; every later send
+      // (resend, correction, or a re-approval after re-placement) matches the
+      // existing row by candidate + bank and overwrites the data columns, so we
+      // never get duplicate rows and the amount always reflects the latest edit.
       fetch('/api/tracker/append', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ invoice: invoiceForSend, commissions, mode: resendMode ? 'upsert' : 'append' }),
+        body: JSON.stringify({ invoice: invoiceForSend, commissions, mode: 'upsert' }),
       }).then((r) => r.json()).then((d) => {
-        if (d.ok) console.log(`[tracker] ${d.mode === 'upsert' ? 'updated' : 'appended'} at`, d.range);
+        if (d.ok) console.log('[tracker] written at', d.range);
         else if (d.skipped) console.log('[tracker] skipped:', d.reason);
         else console.warn('[tracker] failed:', d.error);
       }).catch((e) => console.warn('[tracker] error:', e));
 
-      // Mark draft as approved
+      // Mark draft as approved AND persist the final edited invoice, so the
+      // sidebar amount and any later re-open reflect the corrected figures
+      // (not the pre-edit snapshot).
       const currentLoxoId = activeLoxoId ?? (activeLoxoPlacementId ? `loxo_${activeLoxoPlacementId}` : null);
       if (currentLoxoId) {
+        const updatedDraft = { ...invoiceForSend, ...(commissions.length > 0 ? { commissions } : {}) };
         fetch('/api/loxo/drafts', {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: currentLoxoId, updates: { status: 'approved' } }),
+          body: JSON.stringify({ id: currentLoxoId, updates: {
+            status: 'approved',
+            invoiceData: updatedDraft,
+            invoiceAmount: calAmount,
+          } }),
         }).catch(console.warn);
-        setLoxoDrafts((prev) => prev.map((d) => d.id === currentLoxoId ? { ...d, status: 'approved' as const } : d));
+        setLoxoDrafts((prev) => prev.map((d) => d.id === currentLoxoId ? { ...d, status: 'approved' as const, invoiceAmount: calAmount } : d));
       }
 
       const sentTo = [email.toEmail, ...allCc];
