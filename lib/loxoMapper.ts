@@ -5,7 +5,7 @@
 // and update the SLUG_* constants below to match.
 
 import { LoxoPlacement, LoxoJob, LoxoPerson, LoxoCompany, LoxoDynamicField, customField } from './loxo';
-import { PlacementInvoice, emptyInvoice, ContractType, FeeBasis } from './types';
+import { PlacementInvoice, emptyInvoice, ContractType, FeeBasis, FeeType } from './types';
 
 // ── UPDATE THESE after visiting /api/loxo/fields ─────────────────────
 const SLUG_CONTRACT_TYPE        = 'contract_type';
@@ -112,14 +112,21 @@ export function mapLoxoToInvoice(
   if (!contractType) contractType = 'contingent';
   inv.contractType = contractType;
 
-  // Fee — the Loxo placement form has a Fee value + a Fee type. Field names
-  // and value formats vary by tenant, so resolveFee pulls defensively:
-  //   • numbers may arrive as strings with %, $, or commas ("25%", "$25,000")
-  //   • the fee may live in a dynamic/custom field, not a native one
-  //   • the type may be explicit ("Percentage"/"Flat") or only inferable
-  const fee     = resolveFee(placement, job, df);
-  const feePct  = fee.percent;   // contract fee % (0 when a flat fee applies)
-  const flatFee = fee.flat;      // flat invoice amount (0 when a % applies)
+  // Fee — the Loxo placement form has a Fee value + a Fee type (Percentage /
+  // Flat / Hourly). resolveFee normalises tenant-specific formats into a fee
+  // type plus the relevant value(s).
+  const fee        = resolveFee(placement, job, df);
+  const feeType    = fee.feeType;
+  const feePct     = fee.percent;     // contract fee % (percentage fees)
+  const flatFee    = fee.flat;        // flat invoice amount (flat fees)
+  const hourlyRate = fee.hourlyRate;  // $/hour (hourly fees)
+
+  // Hours (hourly only) — Loxo often doesn't store this on the placement, so
+  // it may be 0 and the approver fills it in. Pull it defensively if present.
+  const hoursTok = parseFeeToken(
+    findDynamicFee(df, 'hours') ?? (placement as unknown as Record<string, unknown>).hours,
+  );
+  const hours = Number.isFinite(hoursTok.value) && hoursTok.value > 0 ? hoursTok.value : 0;
 
   const feeBasisRaw = customField<string>(df, SLUG_FEE_BASIS, '').toLowerCase();
   const feeBasis: FeeBasis =
@@ -133,15 +140,22 @@ export function mapLoxoToInvoice(
   const baseSalary = Number(placement.salary) || 0;
   const year1Bonus = Number(placement.bonus)  || 0;
   const totalComp  = feeBasis === 'base_plus_bonus' ? baseSalary + year1Bonus : baseSalary;
-  const computedAmt = totalComp * (feePct / 100);
-  const invoiceAmt  = flatFee > 0 ? flatFee : computedAmt;
+
+  let invoiceAmt: number;
+  if (feeType === 'flat')        invoiceAmt = flatFee;
+  else if (feeType === 'hourly') invoiceAmt = hourlyRate * hours;
+  else                           invoiceAmt = totalComp * (feePct / 100);
 
   inv.contingent = {
     feeBasis,
+    feeType,
     contractFeePercent: feePct,
     baseSalary,
     year1Bonus,
     totalCompensation:  totalComp,
+    flatAmount:  feeType === 'flat'   ? flatFee    : undefined,
+    hourlyRate:  feeType === 'hourly' ? hourlyRate : undefined,
+    hours:       feeType === 'hourly' ? hours      : undefined,
     invoiceAmount:      Math.round(invoiceAmt * 100) / 100,
   };
 
@@ -153,7 +167,7 @@ export function mapLoxoToInvoice(
 // a dynamic/custom field, a number, or a formatted string ("25%", "$25,000").
 // resolveFee normalises all of that into either a percentage or a flat amount.
 
-interface ResolvedFee { percent: number; flat: number; }
+interface ResolvedFee { feeType: FeeType; percent: number; flat: number; hourlyRate: number; }
 
 // Parse a fee value that may be a number or a string with %, $, or commas.
 function parseFeeToken(raw: unknown): { value: number; hadPercent: boolean; hadDollar: boolean } {
@@ -190,6 +204,7 @@ function resolveFee(
     customField<string>(df, SLUG_FEE_TYPE, '') ||
     (findDynamicFee(df, 'fee', 'type') ?? '')
   ).toLowerCase();
+  const typeSaysHourly  = /hour|hourly|\bhr\b|\/hr|per hour/.test(feeTypeRaw);
   const typeSaysFlat    = /flat|fixed|amount|dollar|\$|usd|retain/.test(feeTypeRaw);
   const typeSaysPercent = /percent|%|pct/.test(feeTypeRaw);
 
@@ -199,10 +214,12 @@ function resolveFee(
   const candidates: unknown[] = [
     customField<unknown>(df, SLUG_FEE_PERCENTAGE, undefined),
     findDynamicFee(df, 'fee', 'percent'),
+    findDynamicFee(df, 'fee', 'rate'),
     findDynamicFee(df, 'fee'),                       // any field mentioning "fee"
     pAny.fee_percentage,
     pAny.fee,
     pAny.fee_amount,
+    pAny.fee_rate,
     jAny.fee_percentage,
     jAny.fee,
   ];
@@ -213,25 +230,31 @@ function resolveFee(
     if (Number.isFinite(t.value) && t.value > 0) { chosen = t; break; }
   }
   if (!Number.isFinite(chosen.value) || chosen.value <= 0) {
-    return { percent: 0, flat: 0 };
+    return { feeType: 'percentage', percent: 0, flat: 0, hourlyRate: 0 };
   }
 
-  // Decide flat vs percentage:
-  // explicit type → symbol carried on the value → magnitude heuristic.
-  let isFlat: boolean;
-  if (typeSaysFlat && !typeSaysPercent)            isFlat = true;
-  else if (typeSaysPercent && !typeSaysFlat)       isFlat = false;
-  else if (chosen.hadDollar && !chosen.hadPercent) isFlat = true;
-  else if (chosen.hadPercent)                      isFlat = false;
-  else                                             isFlat = chosen.value > 100; // 25 → %, 25000 → $
+  // Decide the fee type:
+  // explicit hourly → explicit flat/percent → symbol on the value → magnitude.
+  // Hourly MUST come from the explicit type — an hourly rate like 75 would
+  // otherwise be misread as 75% by the magnitude heuristic.
+  let feeType: FeeType;
+  if (typeSaysHourly)                              feeType = 'hourly';
+  else if (typeSaysFlat && !typeSaysPercent)       feeType = 'flat';
+  else if (typeSaysPercent && !typeSaysFlat)       feeType = 'percentage';
+  else if (chosen.hadDollar && !chosen.hadPercent) feeType = 'flat';
+  else if (chosen.hadPercent)                      feeType = 'percentage';
+  else                                             feeType = chosen.value > 100 ? 'flat' : 'percentage';
 
-  if (isFlat) {
-    return { percent: 0, flat: Math.round(chosen.value * 100) / 100 };
+  if (feeType === 'hourly') {
+    return { feeType, percent: 0, flat: 0, hourlyRate: Math.round(chosen.value * 100) / 100 };
+  }
+  if (feeType === 'flat') {
+    return { feeType, percent: 0, flat: Math.round(chosen.value * 100) / 100, hourlyRate: 0 };
   }
   // Percentage. A fraction like 0.25 means 25%.
   let pct = chosen.value;
   if (pct > 0 && pct <= 1) pct = Math.round(pct * 10000) / 100;
-  return { percent: pct, flat: 0 };
+  return { feeType, percent: pct, flat: 0, hourlyRate: 0 };
 }
 
 // First non-empty, trimmed string from the candidates (treats '' as missing

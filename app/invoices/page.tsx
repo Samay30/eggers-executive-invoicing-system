@@ -230,6 +230,7 @@ function CompensationEditor({ invoice, onChange, readOnly }: {
   readOnly?: boolean;
 }) {
   const type = invoice.contractType || 'contingent';
+  const feeType = invoice.contingent.feeType || 'percentage';
 
   function setContingent(field: string, value: number | string) {
     onChange({
@@ -276,30 +277,74 @@ function CompensationEditor({ invoice, onChange, readOnly }: {
                 className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
             </div>
             <div className="flex items-center gap-2">
-              <div className={`${labelCls} flex-1`}>Fee Basis</div>
-              <select value={invoice.contingent.feeBasis || 'base_only'} disabled={readOnly}
-                onChange={(e) => setContingent('feeBasis', e.target.value)}
+              <div className={`${labelCls} flex-1`}>Fee Type</div>
+              <select value={feeType} disabled={readOnly}
+                onChange={(e) => setContingent('feeType', e.target.value)}
                 className="text-[12px] border border-[var(--border)] rounded-md px-2 py-[4px] bg-white text-[var(--text)] outline-none disabled:bg-[var(--bg)]">
-                <option value="base_only">Base Only</option>
-                <option value="base_plus_bonus">Base + Bonus</option>
+                <option value="percentage">Percentage</option>
+                <option value="flat">Flat</option>
+                <option value="hourly">Hourly</option>
               </select>
             </div>
-            {invoice.contingent.feeBasis === 'base_plus_bonus' && (
+
+            {feeType === 'percentage' && (
+              <>
+                <div className="flex items-center gap-2">
+                  <div className={`${labelCls} flex-1`}>Fee Basis</div>
+                  <select value={invoice.contingent.feeBasis || 'base_only'} disabled={readOnly}
+                    onChange={(e) => setContingent('feeBasis', e.target.value)}
+                    className="text-[12px] border border-[var(--border)] rounded-md px-2 py-[4px] bg-white text-[var(--text)] outline-none disabled:bg-[var(--bg)]">
+                    <option value="base_only">Base Only</option>
+                    <option value="base_plus_bonus">Base + Bonus</option>
+                  </select>
+                </div>
+                {invoice.contingent.feeBasis === 'base_plus_bonus' && (
+                  <div className="flex items-center gap-2">
+                    <div className={`${labelCls} flex-1`}>Year 1 Bonus ($)</div>
+                    <input type="number" min="0" step="1000" disabled={readOnly}
+                      value={Number(invoice.contingent.year1Bonus) || ''}
+                      onChange={(e) => setContingent('year1Bonus', num(e.target.value))}
+                      className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <div className={`${labelCls} flex-1`}>Contract Fee %</div>
+                  <input type="number" min="0" max="100" step="0.5" disabled={readOnly}
+                    value={invoice.contingent.contractFeePercent || ''}
+                    onChange={(e) => setContingent('contractFeePercent', num(e.target.value))}
+                    className={inputCls} style={{ maxWidth: 70 }} placeholder="0" />
+                </div>
+              </>
+            )}
+
+            {feeType === 'flat' && (
               <div className="flex items-center gap-2">
-                <div className={`${labelCls} flex-1`}>Year 1 Bonus ($)</div>
-                <input type="number" min="0" step="1000" disabled={readOnly}
-                  value={Number(invoice.contingent.year1Bonus) || ''}
-                  onChange={(e) => setContingent('year1Bonus', num(e.target.value))}
+                <div className={`${labelCls} flex-1`}>Flat Fee ($)</div>
+                <input type="number" min="0" step="500" disabled={readOnly}
+                  value={Number(invoice.contingent.flatAmount ?? invoice.contingent.invoiceAmount) || ''}
+                  onChange={(e) => setContingent('flatAmount', num(e.target.value))}
                   className={inputCls} style={{ maxWidth: 110 }} placeholder="0" />
               </div>
             )}
-            <div className="flex items-center gap-2">
-              <div className={`${labelCls} flex-1`}>Contract Fee %</div>
-              <input type="number" min="0" max="100" step="0.5" disabled={readOnly}
-                value={invoice.contingent.contractFeePercent || ''}
-                onChange={(e) => setContingent('contractFeePercent', num(e.target.value))}
-                className={inputCls} style={{ maxWidth: 70 }} placeholder="0" />
-            </div>
+
+            {feeType === 'hourly' && (
+              <>
+                <div className="flex items-center gap-2">
+                  <div className={`${labelCls} flex-1`}>Hourly Rate ($)</div>
+                  <input type="number" min="0" step="5" disabled={readOnly}
+                    value={Number(invoice.contingent.hourlyRate) || ''}
+                    onChange={(e) => setContingent('hourlyRate', num(e.target.value))}
+                    className={inputCls} style={{ maxWidth: 90 }} placeholder="0" />
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className={`${labelCls} flex-1`}>Hours</div>
+                  <input type="number" min="0" step="1" disabled={readOnly}
+                    value={Number(invoice.contingent.hours) || ''}
+                    onChange={(e) => setContingent('hours', num(e.target.value))}
+                    className={inputCls} style={{ maxWidth: 90 }} placeholder="0" />
+                </div>
+              </>
+            )}
           </>
         ) : (
           <>
@@ -329,7 +374,11 @@ function CompensationEditor({ invoice, onChange, readOnly }: {
         <div className="text-[10px] text-[var(--gray)] pt-1 border-t border-[var(--border)]">
           Invoice total: <strong className="text-[var(--text)]">{formatCurrency(getInvoiceAmount(invoice))}</strong>
           {type === 'contingent' && (
-            <span> ({formatCurrency(getContingentBreakdown(invoice).totalCompensation)} × {invoice.contingent.contractFeePercent || 0}%)</span>
+            feeType === 'flat'
+              ? <span> (flat fee)</span>
+              : feeType === 'hourly'
+                ? <span> ({formatCurrency(Number(invoice.contingent.hourlyRate) || 0)}/hr × {Number(invoice.contingent.hours) || 0} hrs)</span>
+                : <span> ({formatCurrency(getContingentBreakdown(invoice).totalCompensation)} × {invoice.contingent.contractFeePercent || 0}%)</span>
           )}
         </div>
       </div>
@@ -588,15 +637,20 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     });
     if (toRestore.length > 0) {
       for (const d of toRestore) {
+        // A re-placed candidate needs a fresh invoice, so an already-approved
+        // (sent) draft is reset to 'pending' — this is what moves it out of
+        // Historical, back into Loxo Placements, and flips the check from
+        // green (sent) to yellow (pending). pending/submitted are unchanged.
+        const status = d.status === 'approved' ? 'pending' : d.status;
         fetch('/api/loxo/drafts', {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: d.id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
+          body: JSON.stringify({ id: d.id, updates: { deleted: false, deletedAt: null, deletedReason: null, status } }),
         }).catch(console.warn);
       }
       const restoreIds = new Set(toRestore.map((d) => d.id));
       setLoxoDrafts((prev) => prev.map((d) =>
         restoreIds.has(d.id)
-          ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined }
+          ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined, status: d.status === 'approved' ? 'pending' : d.status }
           : d
       ));
       const n = toRestore.length;
@@ -636,10 +690,15 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             .map((d) => d.id);
           if (rehireDraftIds.length > 0) {
             const set = new Set(rehireDraftIds);
+            const byDraftId = new Map(loxoDrafts.map((d) => [d.id, d] as const));
             for (const id of rehireDraftIds) {
+              // Re-placed → reset an approved (sent) draft to pending so it
+              // returns to Loxo Placements with a yellow pending check.
+              const prior = byDraftId.get(id);
+              const status = prior?.status === 'approved' ? 'pending' : prior?.status;
               fetch('/api/loxo/drafts', {
                 method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id, updates: { deleted: false, deletedAt: null, deletedReason: null } }),
+                body: JSON.stringify({ id, updates: { deleted: false, deletedAt: null, deletedReason: null, ...(status ? { status } : {}) } }),
               }).catch(console.warn);
             }
             // Don't let the "missing draft" verifier below re-flag what we just
@@ -647,7 +706,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             for (const pid of rehired) verifiedExistingIds.current.add(pid);
             setLoxoDrafts((prev) => prev.map((d) =>
               set.has(d.id)
-                ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined }
+                ? { ...d, deleted: false, deletedAt: undefined, deletedReason: undefined, status: d.status === 'approved' ? 'pending' : d.status }
                 : d
             ));
             const n = rehireDraftIds.length;

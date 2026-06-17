@@ -105,13 +105,25 @@ export type ContractType = 'contingent' | 'retained' | '';
 
 export type FeeBasis = 'base_only' | 'base_plus_bonus' | '';
 
+// How a contingent fee is calculated:
+//   percentage → contractFeePercent % of total compensation (default / legacy)
+//   flat       → a fixed dollar amount (flatAmount)
+//   hourly     → hourlyRate × hours
+export type FeeType = 'percentage' | 'flat' | 'hourly';
+
 export interface ContingentFee {
   feeBasis:           FeeBasis;
-  contractFeePercent: number;  // e.g. 25, 30, 33
+  // Optional so existing stored invoices (which predate this field) keep
+  // working — absent is treated as 'percentage'.
+  feeType?:           FeeType;
+  contractFeePercent: number;  // e.g. 25, 30, 33 (percentage fees)
   baseSalary:         number;
   year1Bonus:         number;
   totalCompensation:  number;  // computed = base + (bonus if base_plus_bonus)
-  invoiceAmount:      number;  // computed = feePct% * totalCompensation
+  flatAmount?:        number;  // used when feeType === 'flat'
+  hourlyRate?:        number;  // used when feeType === 'hourly'
+  hours?:             number;  // used when feeType === 'hourly'
+  invoiceAmount:      number;  // computed per feeType
 }
 
 export type RetainedPaymentNumber = 1 | 2 | 3 | null;

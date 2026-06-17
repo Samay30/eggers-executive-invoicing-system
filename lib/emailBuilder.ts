@@ -213,13 +213,25 @@ export function getContingentBreakdown(inv: PlacementInvoice): { totalCompensati
   if (!c) return { totalCompensation: 0, invoiceAmount: 0 };
   const base  = Number(c.baseSalary) || 0;
   const bonus = Number(c.year1Bonus) || 0;
-  const pct   = Number(c.contractFeePercent) || 0;
   const totalCompensation = c.feeBasis === 'base_plus_bonus' ? base + bonus : base;
-  const derived = Math.round(totalCompensation * (pct / 100));
-  return {
-    totalCompensation,
-    invoiceAmount: derived > 0 ? derived : Math.round(Number(c.invoiceAmount) || 0),
-  };
+  const feeType = c.feeType ?? 'percentage';
+
+  let invoiceAmount: number;
+  if (feeType === 'flat') {
+    // Fixed dollar amount. Fall back to a stored invoiceAmount so legacy
+    // flat fees (saved before flatAmount existed) still render.
+    invoiceAmount = Math.round(Number(c.flatAmount ?? c.invoiceAmount) || 0);
+  } else if (feeType === 'hourly') {
+    const rate    = Number(c.hourlyRate) || 0;
+    const hours   = Number(c.hours) || 0;
+    const derived = Math.round(rate * hours);
+    invoiceAmount = derived > 0 ? derived : Math.round(Number(c.invoiceAmount) || 0);
+  } else {
+    const pct     = Number(c.contractFeePercent) || 0;
+    const derived = Math.round(totalCompensation * (pct / 100));
+    invoiceAmount = derived > 0 ? derived : Math.round(Number(c.invoiceAmount) || 0);
+  }
+  return { totalCompensation, invoiceAmount };
 }
 
 export function getInvoiceAmount(inv: PlacementInvoice): number {
@@ -398,22 +410,42 @@ export function buildHtmlBody(inv: PlacementInvoice, commissions?: RecruiterComm
   const effectiveType = inv.contractType
     || (contingentBreakdown.totalCompensation > 0 ? 'contingent' : '');
   if (effectiveType === 'contingent') {
-    const basisText = inv.contingent.feeBasis === 'base_plus_bonus'
-      ? 'Base + Year 1 Bonus'
-      : 'Base Salary Only';
-    lines.push(
-      `  <tr><td style="color:#666;padding-right:14px;">Contract Type:</td><td>Contingent Placement Fee</td></tr>`,
-      `  <tr><td style="color:#666;padding-right:14px;">Fee Basis:</td><td>${esc(basisText)}</td></tr>`,
-      `  <tr><td style="color:#666;padding-right:14px;">Contract Fee %:</td><td>${inv.contingent.contractFeePercent}%</td></tr>`,
-      `  <tr><td colspan="2" style="height:6px;"></td></tr>`,
-      `  <tr><td style="color:#666;padding-right:14px;">Base Salary:</td><td>${formatCurrency(inv.contingent.baseSalary)}</td></tr>`,
-    );
-    if (inv.contingent.feeBasis === 'base_plus_bonus') {
-      lines.push(`  <tr><td style="color:#666;padding-right:14px;">Year 1 Bonus:</td><td>${formatCurrency(inv.contingent.year1Bonus)}</td></tr>`);
+    const feeType = inv.contingent.feeType ?? 'percentage';
+    lines.push(`  <tr><td style="color:#666;padding-right:14px;">Contract Type:</td><td>Contingent Placement Fee</td></tr>`);
+    if (feeType === 'flat') {
+      lines.push(
+        `  <tr><td style="color:#666;padding-right:14px;">Fee Type:</td><td>Flat Fee</td></tr>`,
+        `  <tr><td colspan="2" style="height:6px;"></td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;">Base Salary:</td><td>${formatCurrency(inv.contingent.baseSalary)}</td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;"><strong>Flat Fee:</strong></td><td><strong>${formatCurrency(Number(inv.contingent.flatAmount ?? inv.contingent.invoiceAmount) || 0)}</strong></td></tr>`,
+      );
+    } else if (feeType === 'hourly') {
+      const rate  = Number(inv.contingent.hourlyRate) || 0;
+      const hours = Number(inv.contingent.hours) || 0;
+      lines.push(
+        `  <tr><td style="color:#666;padding-right:14px;">Fee Type:</td><td>Hourly</td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;">Hourly Rate:</td><td>${formatCurrency(rate)}</td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;">Hours:</td><td>${hours}</td></tr>`,
+        `  <tr><td colspan="2" style="height:6px;"></td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;"><strong>Fee (Rate × Hours):</strong></td><td><strong>${formatCurrency(rate * hours)}</strong></td></tr>`,
+      );
+    } else {
+      const basisText = inv.contingent.feeBasis === 'base_plus_bonus'
+        ? 'Base + Year 1 Bonus'
+        : 'Base Salary Only';
+      lines.push(
+        `  <tr><td style="color:#666;padding-right:14px;">Fee Basis:</td><td>${esc(basisText)}</td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;">Contract Fee %:</td><td>${inv.contingent.contractFeePercent}%</td></tr>`,
+        `  <tr><td colspan="2" style="height:6px;"></td></tr>`,
+        `  <tr><td style="color:#666;padding-right:14px;">Base Salary:</td><td>${formatCurrency(inv.contingent.baseSalary)}</td></tr>`,
+      );
+      if (inv.contingent.feeBasis === 'base_plus_bonus') {
+        lines.push(`  <tr><td style="color:#666;padding-right:14px;">Year 1 Bonus:</td><td>${formatCurrency(inv.contingent.year1Bonus)}</td></tr>`);
+      }
+      lines.push(
+        `  <tr><td style="color:#666;padding-right:14px;"><strong>Total Compensation:</strong></td><td><strong>${formatCurrency(contingentBreakdown.totalCompensation)}</strong></td></tr>`,
+      );
     }
-    lines.push(
-      `  <tr><td style="color:#666;padding-right:14px;"><strong>Total Compensation:</strong></td><td><strong>${formatCurrency(contingentBreakdown.totalCompensation)}</strong></td></tr>`,
-    );
   } else if (inv.contractType === 'retained') {
     lines.push(
       `  <tr><td style="color:#666;padding-right:14px;">Contract Type:</td><td>Retained Search</td></tr>`,
@@ -522,19 +554,39 @@ export function buildPlainTextBody(inv: PlacementInvoice, commissions?: Recruite
   const ptBreakdown = getContingentBreakdown(inv);
   const ptType = inv.contractType || (ptBreakdown.totalCompensation > 0 ? 'contingent' : '');
   if (ptType === 'contingent') {
-    const basisText = inv.contingent.feeBasis === 'base_plus_bonus'
-      ? 'Base + Year 1 Bonus' : 'Base Salary Only';
-    lines.push(
-      `  Contract Type:         Contingent Placement Fee`,
-      `  Fee Basis:             ${basisText}`,
-      `  Contract Fee %:        ${inv.contingent.contractFeePercent}%`,
-      '',
-      `  Base Salary:           ${formatCurrency(inv.contingent.baseSalary)}`,
-    );
-    if (inv.contingent.feeBasis === 'base_plus_bonus') {
-      lines.push(`  Year 1 Bonus:          ${formatCurrency(inv.contingent.year1Bonus)}`);
+    const feeType = inv.contingent.feeType ?? 'percentage';
+    lines.push(`  Contract Type:         Contingent Placement Fee`);
+    if (feeType === 'flat') {
+      lines.push(
+        `  Fee Type:              Flat Fee`,
+        '',
+        `  Base Salary:           ${formatCurrency(inv.contingent.baseSalary)}`,
+        `  Flat Fee:              ${formatCurrency(Number(inv.contingent.flatAmount ?? inv.contingent.invoiceAmount) || 0)}`,
+      );
+    } else if (feeType === 'hourly') {
+      const rate  = Number(inv.contingent.hourlyRate) || 0;
+      const hours = Number(inv.contingent.hours) || 0;
+      lines.push(
+        `  Fee Type:              Hourly`,
+        `  Hourly Rate:           ${formatCurrency(rate)}`,
+        `  Hours:                 ${hours}`,
+        '',
+        `  Fee (Rate × Hours):    ${formatCurrency(rate * hours)}`,
+      );
+    } else {
+      const basisText = inv.contingent.feeBasis === 'base_plus_bonus'
+        ? 'Base + Year 1 Bonus' : 'Base Salary Only';
+      lines.push(
+        `  Fee Basis:             ${basisText}`,
+        `  Contract Fee %:        ${inv.contingent.contractFeePercent}%`,
+        '',
+        `  Base Salary:           ${formatCurrency(inv.contingent.baseSalary)}`,
+      );
+      if (inv.contingent.feeBasis === 'base_plus_bonus') {
+        lines.push(`  Year 1 Bonus:          ${formatCurrency(inv.contingent.year1Bonus)}`);
+      }
+      lines.push(`  Total Compensation:    ${formatCurrency(ptBreakdown.totalCompensation)}`);
     }
-    lines.push(`  Total Compensation:    ${formatCurrency(ptBreakdown.totalCompensation)}`);
   } else if (inv.contractType === 'retained') {
     lines.push(
       `  Contract Type:         Retained Search`,
