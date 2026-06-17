@@ -454,6 +454,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [resendMode, setResendMode] = useState(false);
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [extraCc, setExtraCc]       = useState('');
+  // Recipients (TO + CC) Adrian has chosen to remove for this send.
+  const [excludedRecipients, setExcludedRecipients] = useState<string[]>([]);
   const [toast, setToast]           = useState<{ message: string; type?: 'success' | 'error' } | null>(null);
 
   const showToast = useCallback((message: string, type?: 'success' | 'error') => {
@@ -1247,6 +1249,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   // ── Approve + send ────────────────────────────────────────────────
   const handleApprove = useCallback(() => {
     if (!activeInvoice || !email) return;
+    setExcludedRecipients([]); // start each send with the full recipient list
+    setExtraCc('');
     setModalOpen(true);
   }, [activeInvoice, email]);
 
@@ -1258,15 +1262,22 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         ...activeInvoice, status: 'approved',
         approvedAt: new Date().toISOString(), approvedBy: userUsername,
       };
-      const allCc = extraCc.trim() ? [...email.ccEmails, extraCc.trim()] : email.ccEmails;
       const htmlContent   = (activeInvoice as any).overrideHtml || editableHtml;
       const replyTo       = activeInvoice.recruiters[0]?.email || email.toEmail;
       const calAmount     = getInvoiceAmount(invoiceForSend);
 
-      // Single send: ONE calendar invite to Jason (attendee) with everyone
-      // else (Aaron + Adrian + recruiters) CC'd, and the full invoice
-      // details in the body. No separate invoice email.
-      const cc = [email.toEmail, ...allCc].filter(Boolean).filter((a, i, arr) => arr.indexOf(a) === i);
+      // Single send: ONE calendar invite to the attendee with everyone else
+      // CC'd. Start from every default + form-extracted recipient, add any
+      // extra CC, drop the ones Adrian removed, and de-dupe (case-insensitive).
+      const excluded = new Set(excludedRecipients.map((e) => e.trim().toLowerCase()));
+      const cc = [email.toEmail, ...email.ccEmails, ...(extraCc.trim() ? [extraCc.trim()] : [])]
+        .map((a) => a.trim())
+        .filter(Boolean)
+        .filter((a, i, arr) => arr.findIndex((x) => x.toLowerCase() === a.toLowerCase()) === i)
+        .filter((a) => !excluded.has(a.toLowerCase()));
+      if (cc.length === 0) {
+        throw new Error('Add at least one recipient before sending.');
+      }
       const calRes = await fetch('/api/email/calendar-invite', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1320,7 +1331,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         setLoxoDrafts((prev) => prev.map((d) => d.id === currentLoxoId ? { ...d, status: 'approved' as const, invoiceAmount: calAmount } : d));
       }
 
-      const sentTo = [email.toEmail, ...allCc];
+      const sentTo = cc;
       showToast(`${resendMode ? 'Resent' : 'Sent'} to ${sentTo.length} recipient(s)`, 'success');
       setExtraCc('');
       setActiveInvoice(invoiceForSend);
@@ -1331,7 +1342,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     } catch (err: any) {
       showToast(err?.text || err?.message || 'Send failed', 'error');
     } finally { setSending(false); setResendMode(false); }
-  }, [activeInvoice, email, editableHtml, extraCc, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, showToast, appendLogEntry]);
+  }, [activeInvoice, email, editableHtml, extraCc, excludedRecipients, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, showToast, appendLogEntry]);
 
   const invoiceStatus = (activeInvoice?.status as string) || 'draft';
   const isLoxoSource  = !!(activeLoxoId || activeLoxoPlacementId);
@@ -1518,16 +1529,59 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         <Modal onClose={() => setModalOpen(false)}>
           <div className="p-5 max-w-md">
             <h3 className="text-[16px] font-semibold mb-2">Approve and send invoice?</h3>
-            <p className="text-[13px] text-[var(--gray-dk)] mb-4 leading-relaxed">
-              Email will go to <strong>{email.toEmail}</strong> with <strong>{email.ccEmails.length}</strong> CC&apos;d.
-            </p>
-            <div className="mb-4">
-              <label className="block text-[11px] font-semibold text-[var(--gray)] mb-1 uppercase tracking-[.07em]">Add extra CC (optional)</label>
-              <input type="email" placeholder="another@example.com" value={extraCc}
-                onChange={(e) => setExtraCc(e.target.value)}
-                className="w-full border border-[var(--border)] rounded-md px-3 py-[6px] text-[13px] outline-none focus:border-[var(--blue)]" />
-              <div className="text-[10px] text-[var(--gray)] mt-1">Already CC&apos;d: {email.ccEmails.join(', ') || 'none'}</div>
-            </div>
+            {(() => {
+              const excluded = new Set(excludedRecipients.map((e) => e.trim().toLowerCase()));
+              const all = [email.toEmail, ...email.ccEmails]
+                .map((a) => a.trim()).filter(Boolean)
+                .filter((a, i, arr) => arr.findIndex((x) => x.toLowerCase() === a.toLowerCase()) === i);
+              const active = all.filter((a) => !excluded.has(a.toLowerCase()));
+              const extra  = extraCc.trim();
+              const total  = active.length + (extra && !excluded.has(extra.toLowerCase()) ? 1 : 0);
+              const toggle = (eml: string) => setExcludedRecipients((prev) =>
+                prev.some((x) => x.toLowerCase() === eml.toLowerCase())
+                  ? prev.filter((x) => x.toLowerCase() !== eml.toLowerCase())
+                  : [...prev, eml]);
+              return (
+                <>
+                  <p className="text-[13px] text-[var(--gray-dk)] mb-3 leading-relaxed">
+                    The invoice + calendar invite will be sent to <strong>{total}</strong> recipient{total === 1 ? '' : 's'}. Remove anyone who shouldn’t receive it.
+                  </p>
+                  <div className="mb-3">
+                    <label className="block text-[11px] font-semibold text-[var(--gray)] mb-1 uppercase tracking-[.07em]">Recipients</label>
+                    <div className="flex flex-col gap-1 max-h-[180px] overflow-y-auto">
+                      {all.map((eml) => {
+                        const isOut = excluded.has(eml.toLowerCase());
+                        const isTo  = eml.toLowerCase() === email.toEmail.toLowerCase();
+                        return (
+                          <div key={eml}
+                            className={`flex items-center justify-between gap-2 px-2.5 py-[5px] rounded-md border text-[12px] ${isOut ? 'border-[var(--border)] bg-[var(--bg)] opacity-55' : 'border-[var(--border)] bg-white'}`}>
+                            <span className={`truncate ${isOut ? 'line-through text-[var(--gray)]' : 'text-[var(--text)]'}`}>
+                              {eml}{isTo && <span className="text-[10px] text-[var(--gray)] ml-1">(primary)</span>}
+                            </span>
+                            <button type="button" onClick={() => toggle(eml)}
+                              className={`flex-shrink-0 text-[11px] font-medium px-1.5 py-[1px] rounded ${isOut ? 'text-[var(--blue)] hover:underline' : 'text-[var(--red)] hover:underline'}`}>
+                              {isOut ? 'Add back' : 'Remove'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {all.length === 0 && (
+                        <p className="text-[11px] text-[var(--gray)]">No default recipients on this invoice.</p>
+                      )}
+                    </div>
+                    {total === 0 && (
+                      <p className="text-[11px] text-[var(--red)] mt-1">At least one recipient is required to send.</p>
+                    )}
+                  </div>
+                  <div className="mb-4">
+                    <label className="block text-[11px] font-semibold text-[var(--gray)] mb-1 uppercase tracking-[.07em]">Add another recipient (optional)</label>
+                    <input type="email" placeholder="another@example.com" value={extraCc}
+                      onChange={(e) => setExtraCc(e.target.value)}
+                      className="w-full border border-[var(--border)] rounded-md px-3 py-[6px] text-[13px] outline-none focus:border-[var(--blue)]" />
+                  </div>
+                </>
+              );
+            })()}
             <div className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md bg-[var(--blue-lt)] border border-[var(--border)]">
               <span className="text-[14px] mt-[1px]">📅</span>
               <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to all recipients for the candidate&apos;s start date at 8:00 AM.</div>

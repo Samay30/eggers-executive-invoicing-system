@@ -48,8 +48,25 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Missing invoiceId.' }, { status: 400 });
   }
 
-  const attendee = getCalendarInviteRecipient();
-  const cc = (body.cc || []).filter(Boolean).filter((a) => a.toLowerCase() !== attendee.toLowerCase());
+  // Recipients the approver chose to keep (already de-duped client-side, but
+  // be defensive). The attendee is whose calendar the event lands on: keep the
+  // configured default (Jason) when he's still included; if the approver
+  // removed him, land it on the first remaining recipient instead, so a
+  // removal of ANY recipient — including the default — actually takes effect.
+  const provided = (body.cc || [])
+    .map((s) => String(s).trim())
+    .filter(Boolean)
+    .filter((a, i, arr) => arr.findIndex((x) => x.toLowerCase() === a.toLowerCase()) === i);
+  const def = getCalendarInviteRecipient();
+  let attendee: string;
+  if (provided.some((a) => a.toLowerCase() === def.toLowerCase())) {
+    attendee = def;
+  } else if (provided.length > 0) {
+    attendee = provided[0];
+  } else {
+    attendee = def;
+  }
+  const cc = provided.filter((a) => a.toLowerCase() !== attendee.toLowerCase());
   const { ics, summary, description } = buildStartDateInviteICS(body, attendee, body.htmlDetails);
 
   // Subject: prefer the invoice subject, fall back to the event summary
