@@ -479,6 +479,16 @@ export async function upsertTrackerRow(
   }
 
   const token  = await getAccessToken();
+
+  // ── Preferred: locate + update the row INSIDE the formatted table ──
+  // The append path writes via TRACKER_TABLE, so the resend update must read
+  // and patch the SAME table — otherwise it would scan a worksheet by name
+  // (which may not exist / not be the table's sheet) and silently fail.
+  const table = process.env.TRACKER_TABLE;
+  if (table) {
+    return upsertTrackerRowInTable(driveId, fileId, table, token, record);
+  }
+
   const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}`;
 
   // Read the whole used range (headers + data) so we can locate the row.
@@ -567,6 +577,119 @@ export async function upsertTrackerRow(
     throw new Error(`Tracker row update failed (${target}): ${writeRes.status} ${err}`);
   }
   return `${sheet}!${target} (updated)`;
+}
+
+// Locate and update a row inside the configured table (TRACKER_TABLE),
+// matched by Candidate Name (+ Bank Info). Falls back to appending (also via
+// the table) when no matching row is found. Mirrors appendTrackerRow's table
+// path so first-send and resend always touch the same place.
+async function upsertTrackerRowInTable(
+  driveId: string,
+  fileId:  string,
+  table:   string,
+  token:   string,
+  record:  Record<string, string | number | boolean | null>,
+): Promise<string> {
+  const tBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}`;
+
+  const hdrRes = await fetch(`${tBase}/headerRowRange?$select=values`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!hdrRes.ok) {
+    throw new Error(`Tracker table header read failed (table "${table}"): ${hdrRes.status} ${await hdrRes.text()}`);
+  }
+  const hdr = await hdrRes.json();
+  const headers: string[] = (((hdr.values && hdr.values[0]) || []) as unknown[])
+    .map((h) => (h == null ? '' : String(h)));
+  if (headers.length === 0) throw new Error(`Tracker table "${table}" has no header row.`);
+
+  const bodyRes = await fetch(`${tBase}/dataBodyRange?$select=address,values`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!bodyRes.ok) {
+    throw new Error(`Tracker table data read failed (table "${table}"): ${bodyRes.status} ${await bodyRes.text()}`);
+  }
+  const body = await bodyRes.json();
+  const rows: unknown[][] = Array.isArray(body.values) ? body.values : [];
+  if (rows.length === 0) {
+    // No data rows yet → append instead of updating.
+    return appendTrackerRow([], record);
+  }
+
+  const norm = (v: unknown) => (v == null ? '' : String(v).trim().toLowerCase());
+  const headerIdx = new Map<string, number>();
+  headers.forEach((h, i) => headerIdx.set(h.trim().toLowerCase(), i));
+  const recGet = (header: string): string | number | boolean | null | undefined => {
+    const k = header.trim().toLowerCase();
+    for (const [rk, rv] of Object.entries(record)) {
+      if (rk.trim().toLowerCase() === k) return rv;
+    }
+    return undefined;
+  };
+
+  const nameIdx  = headerIdx.get('candidate name');
+  const bankIdx  = headerIdx.get('bank info');
+  const wantName = norm(recGet('Candidate Name'));
+  const wantBank = norm(recGet('Bank Info'));
+
+  // Find the matching data row (last match wins on duplicates).
+  let matchIndex = -1; // 0-based within the data body
+  if (nameIdx != null && wantName) {
+    for (let r = 0; r < rows.length; r++) {
+      const nameOk = norm(rows[r][nameIdx]) === wantName;
+      const bankOk = bankIdx == null || !wantBank || norm(rows[r][bankIdx]) === wantBank;
+      if (nameOk && bankOk) matchIndex = r;
+    }
+    if (matchIndex === -1) {
+      for (let r = 0; r < rows.length; r++) {
+        if (norm(rows[r][nameIdx]) === wantName) matchIndex = r;
+      }
+    }
+  }
+  if (matchIndex === -1) {
+    // No existing row for this candidate → append a fresh one.
+    return appendTrackerRow([], record);
+  }
+
+  // Merge: overwrite data columns with corrected values; keep workflow-status
+  // columns (PRESERVE_ON_UPDATE) and anything we don't have a value for.
+  const existingRow = rows[matchIndex] as (string | number | boolean | null)[];
+  const newRow = headers.map((h, i) => {
+    const key      = h.trim().toLowerCase();
+    const existing = (existingRow[i] ?? null) as string | number | boolean | null;
+    if (PRESERVE_ON_UPDATE.has(key)) return existing;
+    const rv = recGet(h);
+    if (rv === undefined || rv === null || rv === '') return existing;
+    return rv;
+  });
+
+  // Derive the worksheet + absolute range for the matched row from the data
+  // body's address (e.g. "Sheet1!A2:R57"), so we patch exactly that row.
+  const addr = String(body.address || '');
+  const bang = addr.lastIndexOf('!');
+  let sheetName = bang >= 0 ? addr.slice(0, bang) : (process.env.TRACKER_SHEET || 'Master Invoice Tracker');
+  if (sheetName.startsWith("'") && sheetName.endsWith("'")) {
+    sheetName = sheetName.slice(1, -1).replace(/''/g, "'");
+  }
+  const cells     = bang >= 0 ? addr.slice(bang + 1) : 'A1:A1';
+  const startCell = cells.split(':')[0];
+  const endCell   = cells.split(':')[1] || startCell;
+  const startRow  = parseInt((startCell.match(/\d+/) || ['1'])[0], 10);
+  const startCol  = (startCell.match(/^[A-Z]+/) || ['A'])[0];
+  const endCol    = (endCell.match(/^[A-Z]+/)   || ['A'])[0];
+  const targetRow = startRow + matchIndex;
+  const target    = `${startCol}${targetRow}:${endCol}${targetRow}`;
+
+  const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheetName)}`;
+  const writeRes = await fetch(`${wsBase}/range(address='${target}')`, {
+    method:  'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ values: [newRow] }),
+  });
+  if (!writeRes.ok) {
+    throw new Error(`Tracker table row update failed (${target}): ${writeRes.status} ${await writeRes.text()}`);
+  }
+  return `${sheetName}!${target} (updated in ${table})`;
 }
 
 /** Convert a 1-based column number to its Excel letter (1→A, 27→AA, etc.). */
