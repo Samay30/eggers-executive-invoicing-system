@@ -410,3 +410,99 @@ export function buildStartDateInviteICS(
     startDateCompact: startDate,
   };
 }
+// ── Follow-up reminders (90-day check-in / client thank-you) ─────────
+// Additive feature: a placement can schedule extra calendar reminders
+// AFTER the start-date invite. This builder is a generalized clone of
+// buildStartDateInviteICS — identical VTIMEZONE (Central, DST aware),
+// fold/escape, 8:00–9:00 AM local window and 1-day alarm — but takes an
+// arbitrary date, summary, description and UID. The original start-date
+// invite (buildStartDateInviteICS) is intentionally left exactly as-is.
+
+export interface FollowUpInviteInput {
+  uid:              string;   // stable per (invoice, reminder type) → idempotent re-sends
+  date:             string;   // ISO YYYY-MM-DD
+  summary:          string;
+  description:      string;   // plain-text body
+  htmlDescription?: string;   // optional rich (X-ALT-DESC) body
+}
+
+export function buildFollowUpInviteICS(input: FollowUpInviteInput): { ics: string } {
+  function toICSDate(iso: string): string {
+    if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso.replace(/-/g, '');
+    return new Date().toISOString().split('T')[0].replace(/-/g, '');
+  }
+  function toICSTimestamp(date: Date): string {
+    return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  }
+
+  const day        = toICSDate(input.date);
+  const now        = toICSTimestamp(new Date());
+  const tzid       = process.env.CALENDAR_TZID || 'America/Chicago';
+  const startLocal = `${day}T080000`;
+  const endLocal   = `${day}T090000`;
+
+  const rawLines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Eggers Executive Search//Invoice Portal//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VTIMEZONE',
+    `TZID:${tzid}`,
+    'BEGIN:DAYLIGHT',
+    'TZOFFSETFROM:-0600',
+    'TZOFFSETTO:-0500',
+    'TZNAME:CDT',
+    'DTSTART:19700308T020000',
+    'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU',
+    'END:DAYLIGHT',
+    'BEGIN:STANDARD',
+    'TZOFFSETFROM:-0500',
+    'TZOFFSETTO:-0600',
+    'TZNAME:CST',
+    'DTSTART:19701101T020000',
+    'RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU',
+    'END:STANDARD',
+    'END:VTIMEZONE',
+    'BEGIN:VEVENT',
+    `UID:${input.uid}`,
+    'SEQUENCE:0',
+    `DTSTAMP:${now}`,
+    `DTSTART;TZID=${tzid}:${startLocal}`,
+    `DTEND;TZID=${tzid}:${endLocal}`,
+    `SUMMARY:${icsEscape(input.summary)}`,
+    `DESCRIPTION:${icsEscape(input.description)}`,
+  ];
+  if (input.htmlDescription && input.htmlDescription.trim()) {
+    rawLines.push(`X-ALT-DESC;FMTTYPE=text/html:${icsEscape(input.htmlDescription)}`);
+  }
+  rawLines.push(
+    'STATUS:CONFIRMED',
+    'TRANSP:TRANSPARENT',
+    'BEGIN:VALARM',
+    'TRIGGER:-P1D',
+    'ACTION:DISPLAY',
+    `DESCRIPTION:Tomorrow: ${icsEscape(input.summary)}`,
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  );
+
+  return { ics: rawLines.map(icsFold).join('\r\n') };
+}
+
+// Add N calendar days to an ISO YYYY-MM-DD date (UTC-safe, DST-agnostic for
+// the date arithmetic). Returns null on malformed input so callers can skip.
+export function addDaysISO(iso: string, days: number): string | null {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (isNaN(d.getTime())) return null;
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().split('T')[0];
+}
+
+// Who receives the client thank-you / gift reminder. Defaults to Adrian.
+// Override with FOLLOWUP_GIFT_TO. (EMAIL_TEST_RECIPIENT still redirects it.)
+export function getFollowUpGiftRecipient(): string {
+  return (process.env.FOLLOWUP_GIFT_TO || 'adrianr@eggersesearch.com').trim();
+}

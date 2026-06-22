@@ -456,6 +456,9 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [extraCc, setExtraCc]       = useState('');
   // Recipients (TO + CC) Adrian has chosen to remove for this send.
   const [excludedRecipients, setExcludedRecipients] = useState<string[]>([]);
+  // Jason's 90-day follow-ups: recruiter check-in + Adrian client thank-you/gift.
+  // Opt-in (default on); only fires when the invoice has an official start date.
+  const [scheduleFollowUps, setScheduleFollowUps] = useState(true);
   const [toast, setToast]           = useState<{ message: string; type?: 'success' | 'error' } | null>(null);
 
   const showToast = useCallback((message: string, type?: 'success' | 'error') => {
@@ -1257,6 +1260,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const confirmSend = useCallback(async () => {
     if (!activeInvoice || !email) return;
     setModalOpen(false); setSending(true);
+    let followUpFailed = false;
     try {
       const invoiceForSend: PlacementInvoice = {
         ...activeInvoice, status: 'approved',
@@ -1300,6 +1304,41 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         throw new Error(d.error || 'Calendar invite send failed');
       }
 
+      // 90-day follow-ups (recruiter check-in + Adrian client thank-you/gift).
+      // Additive and strictly non-fatal: the invoice + start-date invite have
+      // already gone out, so a failure here must never throw and undo the
+      // success. Skipped automatically when there's no official start date.
+      if (scheduleFollowUps && invoiceForSend.officialStartDate) {
+        try {
+          const fuRes = await fetch('/api/email/follow-ups', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              invoiceId:          invoiceForSend.id,
+              candidateFullName:  invoiceForSend.candidateFullName,
+              newPosition:        invoiceForSend.newPosition,
+              institutionName:    invoiceForSend.institutionName,
+              bankLocationMarket: invoiceForSend.bankLocationMarket,
+              officialStartDate:  invoiceForSend.officialStartDate,
+              recruiters:         invoiceForSend.recruiters,
+              hiringOfficials:    invoiceForSend.hiringOfficials,
+              apContact:          invoiceForSend.apContact,
+              offsetDays:         90,
+              replyTo,
+            }),
+          });
+          const fu = await fuRes.json().catch(() => ({} as any));
+          if (!fuRes.ok || !fu.ok) {
+            followUpFailed = true;
+            console.warn('[follow-ups] not scheduled:', fu.error || fuRes.statusText);
+          } else {
+            console.log('[follow-ups] scheduled for', fu.date, fu.results);
+          }
+        } catch (e: any) {
+          followUpFailed = true;
+          console.warn('[follow-ups] error:', e?.message || e);
+        }
+      }
+
       // Tracker — ALWAYS find-or-update the candidate's row instead of blindly
       // appending. The first send finds no match and appends; every later send
       // (resend, correction, or a re-approval after re-placement) matches the
@@ -1332,7 +1371,11 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       }
 
       const sentTo = cc;
-      showToast(`${resendMode ? 'Resent' : 'Sent'} to ${sentTo.length} recipient(s)`, 'success');
+      const baseMsg = `${resendMode ? 'Resent' : 'Sent'} to ${sentTo.length} recipient(s)`;
+      showToast(
+        followUpFailed ? `${baseMsg}. 90-day follow-ups couldn't be scheduled.` : baseMsg,
+        followUpFailed ? 'error' : 'success',
+      );
       setExtraCc('');
       setActiveInvoice(invoiceForSend);
       if (!activeOneDriveId && !activeLoxoId && !activeLoxoPlacementId) {
@@ -1342,7 +1385,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     } catch (err: any) {
       showToast(err?.text || err?.message || 'Send failed', 'error');
     } finally { setSending(false); setResendMode(false); }
-  }, [activeInvoice, email, editableHtml, extraCc, excludedRecipients, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, showToast, appendLogEntry]);
+  }, [activeInvoice, email, editableHtml, extraCc, excludedRecipients, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, scheduleFollowUps, showToast, appendLogEntry]);
 
   const invoiceStatus = (activeInvoice?.status as string) || 'draft';
   const isLoxoSource  = !!(activeLoxoId || activeLoxoPlacementId);
@@ -1586,6 +1629,17 @@ function InvoicesContent({ userRole, userName, userUsername }: {
               <span className="text-[14px] mt-[1px]">📅</span>
               <div className="text-[11px] text-[var(--gray-dk)] leading-relaxed">A <strong>calendar invite</strong> will be sent to all recipients for the candidate&apos;s start date at 8:00 AM.</div>
             </div>
+            <label className="flex items-start gap-2 mb-4 px-3 py-2 rounded-md border border-[var(--border)] bg-white cursor-pointer">
+              <input type="checkbox" checked={scheduleFollowUps}
+                onChange={(e) => setScheduleFollowUps(e.target.checked)}
+                className="mt-[2px] accent-[var(--blue)]" />
+              <span className="text-[11px] text-[var(--gray-dk)] leading-relaxed">
+                Schedule <strong>90-day follow-ups</strong>: a check-in reminder for the recruiter (call the candidate &amp; hiring manager) and a client thank-you/gift reminder for Adrian, both dated 90 days after the start date.
+                {!activeInvoice.officialStartDate && (
+                  <span className="block text-[var(--red)] mt-0.5">No official start date on this invoice — follow-ups will be skipped.</span>
+                )}
+              </span>
+            </label>
             <div className="flex gap-2 justify-end">
               <button onClick={() => setModalOpen(false)}
                 className="px-4 py-[6px] text-[13px] rounded-md border border-[var(--border)] bg-white hover:bg-[var(--bg)]">Cancel</button>
