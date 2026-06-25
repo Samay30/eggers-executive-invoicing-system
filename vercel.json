@@ -1,4 +1,17 @@
 {
   "buildCommand": "npm run build",
-  "framework": "astro"
+  "outputDirectory": ".next",
+  "framework": "astro",
+  "regions": ["iad1"],
+  "crons": [
+    { "path": "/api/loxo/scan", "schedule": "*/10 * * * *" }
+  ],
+  "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store, must-revalidate" }
+      ]
+    }
+  ]
 }
