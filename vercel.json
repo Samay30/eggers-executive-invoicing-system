@@ -1,7 +1,7 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": ".next",
-  "framework": "astro",
+  "framework": "next.js",
   "regions": ["iad1"],
   "crons": [
     { "path": "/api/loxo/scan", "schedule": "*/10 * * * *" }
