@@ -456,8 +456,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [extraCc, setExtraCc]       = useState('');
   // Recipients (TO + CC) Adrian has chosen to remove for this send.
   const [excludedRecipients, setExcludedRecipients] = useState<string[]>([]);
-  // Jason's 90-day follow-ups: recruiter check-in + Adrian client thank-you/gift.
-  // Opt-in (default on); only fires when the invoice has an official start date.
+  // Placement follow-ups: Adrian thank-you (+10d) + Adrian placement
+  // follow-up (+100d). Opt-in (default on); only fires with a start date.
   const [scheduleFollowUps, setScheduleFollowUps] = useState(true);
   const [toast, setToast]           = useState<{ message: string; type?: 'success' | 'error' } | null>(null);
 
@@ -1304,10 +1304,10 @@ function InvoicesContent({ userRole, userName, userUsername }: {
         throw new Error(d.error || 'Calendar invite send failed');
       }
 
-      // 90-day follow-ups (recruiter check-in + Adrian client thank-you/gift).
-      // Additive and strictly non-fatal: the invoice + start-date invite have
-      // already gone out, so a failure here must never throw and undo the
-      // success. Skipped automatically when there's no official start date.
+      // Placement follow-ups (Adrian thank-you at +10d, placement follow-up
+      // at +100d). Additive and strictly non-fatal: the invoice + start-date
+      // invite have already gone out, so a failure here must never throw and
+      // undo the success. Skipped automatically when there's no start date.
       if (scheduleFollowUps && invoiceForSend.officialStartDate) {
         try {
           const fuRes = await fetch('/api/email/follow-ups', {
@@ -1319,7 +1319,6 @@ function InvoicesContent({ userRole, userName, userUsername }: {
               institutionName:    invoiceForSend.institutionName,
               bankLocationMarket: invoiceForSend.bankLocationMarket,
               officialStartDate:  invoiceForSend.officialStartDate,
-              recruiters:         invoiceForSend.recruiters,
               hiringOfficials:    invoiceForSend.hiringOfficials,
               apContact:          invoiceForSend.apContact,
               replyTo,
@@ -1633,7 +1632,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                 onChange={(e) => setScheduleFollowUps(e.target.checked)}
                 className="mt-[2px] accent-[var(--blue)]" />
               <span className="text-[11px] text-[var(--gray-dk)] leading-relaxed">
-                Schedule <strong>placement follow-ups</strong>: a 90-day recruiter check-in (call the candidate &amp; hiring manager), a 10-day client thank-you/gift reminder for Adrian, and a placement follow-up for Adrian ~90 days after the thank-you.
+                Schedule <strong>placement follow-ups</strong>: a 10-day client thank-you reminder for Adrian, and a placement follow-up reminder for Adrian ~90 days after the thank-you.
                 {!activeInvoice.officialStartDate && (
                   <span className="block text-[var(--red)] mt-0.5">No official start date on this invoice — follow-ups will be skipped.</span>
                 )}

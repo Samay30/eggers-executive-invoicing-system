@@ -501,8 +501,9 @@ export function addDaysISO(iso: string, days: number): string | null {
   return d.toISOString().split('T')[0];
 }
 
-// Who receives the client thank-you / gift reminder. Defaults to Adrian.
-// Override with FOLLOWUP_GIFT_TO. (EMAIL_TEST_RECIPIENT still redirects it.)
-export function getFollowUpGiftRecipient(): string {
-  return (process.env.FOLLOWUP_GIFT_TO || 'adrianr@eggersesearch.com').trim();
+// Who receives the Adrian-facing follow-up reminders (thank-you + placement
+// follow-up). Defaults to Adrian. Override with FOLLOWUP_TO.
+// (EMAIL_TEST_RECIPIENT still redirects it.)
+export function getFollowUpRecipient(): string {
+  return (process.env.FOLLOWUP_TO || 'adrianr@eggersesearch.com').trim();
 }
