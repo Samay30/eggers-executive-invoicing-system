@@ -1,7 +1,7 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": ".next",
-  "framework": "next.js",
+  "framework": "nextjs",
   "regions": ["iad1"],
   "crons": [
     { "path": "/api/loxo/scan", "schedule": "*/10 * * * *" }
