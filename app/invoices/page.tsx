@@ -1322,7 +1322,6 @@ function InvoicesContent({ userRole, userName, userUsername }: {
               recruiters:         invoiceForSend.recruiters,
               hiringOfficials:    invoiceForSend.hiringOfficials,
               apContact:          invoiceForSend.apContact,
-              offsetDays:         90,
               replyTo,
             }),
           });
@@ -1331,7 +1330,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
             followUpFailed = true;
             console.warn('[follow-ups] not scheduled:', fu.error || fuRes.statusText);
           } else {
-            console.log('[follow-ups] scheduled for', fu.date, fu.results);
+            console.log('[follow-ups] scheduled', fu.dates, fu.results);
           }
         } catch (e: any) {
           followUpFailed = true;
@@ -1634,7 +1633,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                 onChange={(e) => setScheduleFollowUps(e.target.checked)}
                 className="mt-[2px] accent-[var(--blue)]" />
               <span className="text-[11px] text-[var(--gray-dk)] leading-relaxed">
-                Schedule <strong>90-day follow-ups</strong>: a check-in reminder for the recruiter (call the candidate &amp; hiring manager) and a client thank-you/gift reminder for Adrian, both dated 90 days after the start date.
+                Schedule <strong>placement follow-ups</strong>: a 90-day recruiter check-in (call the candidate &amp; hiring manager), a 10-day client thank-you/gift reminder for Adrian, and a placement follow-up for Adrian ~90 days after the thank-you.
                 {!activeInvoice.officialStartDate && (
                   <span className="block text-[var(--red)] mt-0.5">No official start date on this invoice — follow-ups will be skipped.</span>
                 )}
