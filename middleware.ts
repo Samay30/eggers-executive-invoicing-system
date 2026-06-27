@@ -8,9 +8,8 @@ const SESSION_COOKIE = 'ees_session';
 const PUBLIC_PATHS = [
   '/login',
   '/api/auth/login',
+  '/api/auth/callback',
   '/api/auth/logout',
-  '/api/auth/reset-password',
-  '/api/auth/verify-reset',
   '/api/health',
   '/_next',
   '/favicon.ico',
