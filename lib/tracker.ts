@@ -38,19 +38,39 @@ export interface TrackerColumn {
   value:  (inv: PlacementInvoice, commissions: RecruiterCommission[]) => string | number | null;
 }
 
-/** City portion of "City, State" (everything before the last comma). */
+/**
+ * Raw "City, State" (or "City, State ZIP") string for the placement.
+ * Prefers the bank/job market location; falls back to the branch/office
+ * location when the market field wasn't populated.
+ */
+function locationString(inv: PlacementInvoice): string {
+  return (inv.bankLocationMarket || inv.specificBranchLocation || '').trim();
+}
+
+/** City portion of "City, State[ ZIP]" (everything before the last comma). */
 function cityOf(inv: PlacementInvoice): string {
-  const loc = (inv.bankLocationMarket || inv.specificBranchLocation || '').trim();
+  const loc = locationString(inv);
   if (!loc) return '';
   const i = loc.lastIndexOf(',');
   return (i === -1 ? loc : loc.slice(0, i)).trim();
 }
 
-/** State portion of "City, State" (everything after the last comma). */
+/**
+ * State portion of "City, State[ ZIP]" (everything after the last comma,
+ * with any trailing ZIP/ZIP+4 stripped off). Falls back to the branch/office
+ * location — same source cityOf() uses — so the two stay consistent instead
+ * of city showing up while state silently comes back blank.
+ */
 function stateOf(inv: PlacementInvoice): string {
-  const loc = (inv.bankLocationMarket || '').trim();
+  const loc = locationString(inv);
+  if (!loc) return '';
   const i = loc.lastIndexOf(',');
-  return i === -1 ? '' : loc.slice(i + 1).trim();
+  if (i === -1) return '';
+  return loc
+    .slice(i + 1)
+    .trim()
+    .replace(/\s*\d{5}(-\d{4})?\s*$/, '') // drop a trailing ZIP or ZIP+4
+    .trim();
 }
 
 /** Trimmed, non-empty recruiter names in order (recruiter 1, 2, 3…). */
@@ -95,8 +115,12 @@ export const TRACKER_COLUMNS: TrackerColumn[] = [
   { header: 'Candidate Name', value: (inv) => inv.candidateFullName || '' },
   // F
   { header: 'Bank Info', value: (inv) => inv.institutionName || '' },
-  // G - freshly approved invoices are sent and awaiting payment
-  { header: 'Pending/Received', value: () => 'Sent and Pending' },
+  // G - newly created rows haven't actually gone out yet; the invoice send
+  // flow / resend flow is what flips this to "Sent and Pending" or
+  // "Received" later. PRESERVE_ON_UPDATE (lib/graph.ts) already protects
+  // this column from being clobbered on resend, so it's safe to seed it
+  // with the accurate starting state here.
+  { header: 'Pending/Received', value: () => 'Not Sent' },
   // H
   { header: 'Invoice Amount', value: (inv) => invoiceAmount(inv) },
   // I

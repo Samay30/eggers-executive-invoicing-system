@@ -94,10 +94,18 @@ export function mapLoxoToInvoice(
 
   const jobAny     = job as unknown as Record<string, any>;
   const companyAny = company as unknown as Record<string, any>;
+  // Structured "City, State" built from discrete city/state fields (job's own
+  // if Loxo returns them, otherwise the company/bank HQ's). This is the value
+  // that reliably carries a state — job.location and location_name are free
+  // text on the Loxo side and very often come back as just a city or market
+  // name ("Omaha") with no state at all.
   const cityState  = [jobAny.city ?? companyAny.city, jobAny.state ?? companyAny.state]
     .filter(Boolean).join(', ');
   inv.newPosition            = firstStr(job.title, jobAny.name);
-  inv.bankLocationMarket     = firstStr(job.location, jobAny.location_name, cityState);
+  // Prefer the structured cityState first so State reliably makes it through
+  // to the invoice/master tracker; only fall back to the free-text location
+  // fields when neither job nor company has discrete city/state data.
+  inv.bankLocationMarket     = firstStr(cityState, job.location, jobAny.location_name);
   inv.specificBranchLocation = firstStr(job.office_location, jobAny.office);
   inv.notes                  = firstStr(placement.notes);
 
