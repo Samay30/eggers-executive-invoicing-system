@@ -753,3 +753,41 @@ export async function writeLoxoDrafts(drafts: unknown[]): Promise<void> {
   });
   if (!res.ok) { const e = await res.text(); throw new Error(`Failed to write loxo_drafts: ${e}`); }
 }
+
+// ── Bank contact directory (JSON file in OneDrive) ────────────────────
+// Persists prior HQ / AP / hiring-official contact info per institution, so
+// it's kept across placements rather than lost/re-entered each time. Lives
+// at:
+//   EES Placements / _log / bank_directory.json
+// Same storage pattern as the Loxo drafts and approval log files above —
+// small JSON blob, read-modify-write, auto-created on first write.
+
+const BANK_DIRECTORY_FILE = 'bank_directory.json';
+
+function buildBankDirectoryEndpoint(): string {
+  const path = `EES Placements/${LOG_FOLDER_NAME}/${BANK_DIRECTORY_FILE}`;
+  return `${buildDriveBaseEndpoint()}/root:/${encodeURI(path)}`;
+}
+
+export async function readBankDirectory(): Promise<unknown[]> {
+  const token    = await getAccessToken();
+  const endpoint = `${buildBankDirectoryEndpoint()}:/content`;
+  const res = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) return [];
+  if (!res.ok) { const e = await res.text(); throw new Error(`Failed to read bank_directory: ${e}`); }
+  const text = await res.text();
+  if (!text.trim()) return [];
+  try { const p = JSON.parse(text); return Array.isArray(p) ? p : []; }
+  catch { return []; }
+}
+
+export async function writeBankDirectory(records: unknown[]): Promise<void> {
+  const token    = await getAccessToken();
+  const endpoint = `${buildBankDirectoryEndpoint()}:/content`;
+  const res = await fetch(endpoint, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(records, null, 2),
+  });
+  if (!res.ok) { const e = await res.text(); throw new Error(`Failed to write bank_directory: ${e}`); }
+}

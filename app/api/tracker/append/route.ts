@@ -7,6 +7,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
 import { appendTrackerRow, upsertTrackerRow } from '@/lib/graph';
 import { buildTrackerRow, buildTrackerRecord, summariseTrackerRow } from '@/lib/tracker';
+import { upsertBankRecordFromInvoice } from '@/lib/bankDirectory';
 import { PlacementInvoice, RecruiterCommission } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -55,7 +56,22 @@ export async function POST(request: NextRequest) {
     const range = mode === 'upsert'
       ? await upsertTrackerRow(values, record)
       : await appendTrackerRow(values, record);
-    return NextResponse.json({ ok: true, range, summary, mode });
+
+    // Best-effort: save this invoice's HQ/AP/hiring-official contact info to
+    // the bank directory so it's available to prefill the next invoice for
+    // the same institution, with prior contacts preserved as history. A
+    // failure here should never block a successful tracker write — the
+    // approval already succeeded, this is a bonus convenience feature.
+    let bankDirectory: { status: string; institutionKey: string } | { error: string } | undefined;
+    try {
+      bankDirectory = await upsertBankRecordFromInvoice(invoice);
+    } catch (bankErr) {
+      const bankMsg = bankErr instanceof Error ? bankErr.message : 'Unknown error';
+      console.warn('[tracker/append] bank directory update failed (non-fatal):', bankMsg);
+      bankDirectory = { error: bankMsg };
+    }
+
+    return NextResponse.json({ ok: true, range, summary, mode, bankDirectory });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[tracker/append]', message);

@@ -274,6 +274,36 @@ export function emptyInvoice(): PlacementInvoice {
   };
 }
 
+// ── Bank contact directory ─────────────────────────────────────────────
+// Persists Bank HQ / AP-billing / hiring-official contact info per
+// institution across placements, keyed off the SAME shape as the manually
+// editable "Client Invoice Information" section (ClientInvoiceInfo) — that
+// is the data that actually drives the sent email, so this is what needs
+// to be recognized and offered back on the next placement for that bank.
+//
+// Not tied to the legacy extracted headquarters/apContact/hiringOfficials
+// fields on PlacementInvoice — those are populated by the extractor/Loxo
+// mapper but aren't rendered or used to build the email; clientInvoiceInfo
+// is the real, user-facing, user-edited source of truth.
+
+export interface BankRecordSnapshot {
+  bankHeadquarters: ClientInvoiceInfo['bankHeadquarters'];
+  apBillingContact: ClientInvoiceInfo['apBillingContact'];
+  hiringContacts:   ClientInvoiceContact[];  // up to 3, mirrors the form
+  recordedAt:       string;   // ISO timestamp
+  fromInvoiceId:    string;   // which invoice/candidate this snapshot came from
+  fromCandidate:    string;   // human-readable label for the history list
+}
+
+// The full directory entry for one institution: the latest known-good
+// contact info (current), plus every prior version (history, newest first).
+export interface BankRecord {
+  institutionName: string;             // display name, as most recently seen
+  institutionKey:  string;             // normalized lookup key (lowercase, trimmed)
+  current:         BankRecordSnapshot;
+  history:         BankRecordSnapshot[];
+}
+
 // ── Extended workflow status ──────────────────────────────────────────
 // draft → submitted → under_review → approved
 export type InvoiceStatus = 'draft' | 'submitted' | 'under_review' | 'approved' | 'returned';
