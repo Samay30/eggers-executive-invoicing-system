@@ -6,7 +6,7 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as XLSX from 'xlsx';
-import { PlacementInvoice, RecruiterCommission, emptyInvoice, ClientInvoiceInfo, ClientInvoiceContact, emptyClientInvoiceInfo, YesNo } from '@/lib/types';
+import { PlacementInvoice, RecruiterCommission, emptyInvoice, ClientInvoiceInfo, ClientInvoiceContact, emptyClientInvoiceInfo, YesNo, BankRecord } from '@/lib/types';
 import { OneDriveFile } from '@/lib/graph';
 import { extractFromWorkbook } from '@/lib/extractor';
 import {
@@ -1535,6 +1535,8 @@ function InvoicesContent({ userRole, userName, userUsername }: {
                 value={activeInvoice.clientInvoiceInfo}
                 onChange={handleClientInvoiceInfoChange}
                 readOnly={invoiceStatus === 'approved' && !resendMode}
+                institutionName={activeInvoice.institutionName}
+                invoiceId={activeInvoice.id}
               />
               {isApprover ? (
                 <ApprovePanel invoice={activeInvoice} email={email} sending={sending} onApprove={handleApprove}
@@ -1741,10 +1743,89 @@ function CIIContactBlock({ title, contact, onChange, readOnly }: {
   );
 }
 
-function ClientInvoiceInfoSection({ value, onChange, readOnly }: {
+function BankDirectoryBanner({
+  institutionName, onApply, readOnly,
+}: {
+  institutionName?: string;
+  onApply: (record: BankRecord) => void;
+  readOnly?: boolean;
+}) {
+  const [match, setMatch]     = useState<BankRecord | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+
+  useEffect(() => {
+    const name = (institutionName || '').trim();
+    if (!name) { setMatch(null); return; }
+    let cancelled = false;
+    setLoading(true);
+    fetch(`/api/banks?name=${encodeURIComponent(name)}`)
+      .then((res) => (res.ok ? res.json() : { record: null }))
+      .then((data) => { if (!cancelled) setMatch(data.record ?? null); })
+      .catch(() => { if (!cancelled) setMatch(null); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [institutionName]);
+
+  if (loading) {
+    return <p className="text-[9px] text-[var(--gray)]">Checking for prior contact info on file…</p>;
+  }
+  if (!match) return null;
+
+  const lastDate = match.current.recordedAt
+    ? new Date(match.current.recordedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+    : '';
+
+  return (
+    <div className="rounded-md border border-[var(--blue)]/30 bg-[var(--blue)]/5 p-2 space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[10px] text-[var(--text)]">
+          📇 We have contact info on file for <strong>{match.institutionName}</strong>
+          {lastDate ? ` (last updated ${lastDate}${match.current.fromCandidate ? `, from ${match.current.fromCandidate}` : ''})` : ''}.
+        </p>
+        {!readOnly && (
+          <button type="button" onClick={() => onApply(match)}
+            className="shrink-0 text-[10px] font-medium text-[var(--blue)] hover:underline whitespace-nowrap">
+            Autofill blank fields
+          </button>
+        )}
+      </div>
+      {match.history.length > 0 && (
+        <button type="button" onClick={() => setShowHistory((v) => !v)}
+          className="text-[9px] text-[var(--gray)] hover:underline">
+          {showHistory ? 'Hide' : 'View'} {match.history.length} prior contact record{match.history.length === 1 ? '' : 's'}
+        </button>
+      )}
+      {showHistory && (
+        <div className="space-y-1.5 pt-1 border-t border-[var(--blue)]/20">
+          {match.history.map((snap, i) => {
+            const d = snap.recordedAt
+              ? new Date(snap.recordedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+              : 'unknown date';
+            const apName  = snap.apBillingContact.name  || '—';
+            const apEmail = snap.apBillingContact.email || '—';
+            const hire    = snap.hiringContacts.find((c) => c.name || c.email);
+            return (
+              <div key={i} className="text-[9px] text-[var(--gray-dk)] leading-relaxed">
+                <span className="font-medium">{d}</span>
+                {snap.fromCandidate ? ` (${snap.fromCandidate})` : ''}
+                {' — '}AP: {apName} {apEmail !== '—' ? `<${apEmail}>` : ''}
+                {hire ? ` · Hiring/HR: ${hire.name || hire.email}` : ''}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ClientInvoiceInfoSection({ value, onChange, readOnly, institutionName, invoiceId }: {
   value?: ClientInvoiceInfo;
   onChange: (info: ClientInvoiceInfo) => void;
   readOnly?: boolean;
+  institutionName?: string;
+  invoiceId?: string;
 }) {
   const info = value ?? emptyClientInvoiceInfo();
   const [open, setOpen] = useState(false);
@@ -1760,6 +1841,38 @@ function ClientInvoiceInfoSection({ value, onChange, readOnly }: {
     });
   }
 
+  // Fill in HQ / AP / hiring-official fields from the bank directory's last
+  // known record for this institution. Only fills fields that are currently
+  // blank, so it never clobbers something the user already typed in.
+  function applyBankMatch(record: BankRecord) {
+    const cur = record.current;
+    onChange({
+      ...info,
+      bankHeadquarters: {
+        bankName: info.bankHeadquarters.bankName || cur.bankHeadquarters.bankName,
+        address:  info.bankHeadquarters.address  || cur.bankHeadquarters.address,
+      },
+      apBillingContact: {
+        name:    info.apBillingContact.name    || cur.apBillingContact.name,
+        address: info.apBillingContact.address || cur.apBillingContact.address,
+        phone:   info.apBillingContact.phone   || cur.apBillingContact.phone,
+        email:   info.apBillingContact.email   || cur.apBillingContact.email,
+      },
+      hiringContacts: info.hiringContacts.map((c, i) => {
+        const src = cur.hiringContacts[i];
+        if (!src) return c;
+        return {
+          name:      c.name      || src.name,
+          position:  c.position  || src.position,
+          email:     c.email     || src.email,
+          phone:     c.phone     || src.phone,
+          invoiceCc: c.invoiceCc || src.invoiceCc,
+        };
+      }),
+    });
+    setExpanded(true);
+  }
+
   return (
     <div className="border-b border-[var(--border)]">
       <button type="button" onClick={() => setOpen((v) => !v)}
@@ -1773,6 +1886,15 @@ function ClientInvoiceInfoSection({ value, onChange, readOnly }: {
 
       {open && (
         <div className="px-4 pb-4 space-y-3">
+          {/* key={invoiceId}: forces a fresh mount (and fresh fetch) every time
+              you switch to a different invoice, even when the institution
+              name STRING is identical to the previous invoice (e.g. two
+              different candidates both placed at "First Financial Bank").
+              Without this, React sees the institutionName prop hasn't
+              changed and skips re-running the lookup effect, silently
+              showing a stale result from whichever invoice was open first. */}
+          <BankDirectoryBanner key={invoiceId} institutionName={institutionName} onApply={applyBankMatch} readOnly={readOnly} />
+
           {/* 1st Placement with Client? */}
           <div>
             <label className={CII_LABEL}>1st Placement with Client?</label>
