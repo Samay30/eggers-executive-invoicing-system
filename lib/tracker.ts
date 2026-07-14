@@ -31,7 +31,7 @@
 // API (auto-extends formatting and stays anchored to the table).
 
 import { PlacementInvoice, RecruiterCommission } from './types';
-import { formatCurrency, formatDate } from './emailBuilder';
+import { formatCurrency, formatDate, getContingentBreakdown, getInvoiceAmount } from './emailBuilder';
 
 export interface TrackerColumn {
   header: string;
@@ -93,11 +93,18 @@ function clientRecruiter(inv: PlacementInvoice): string {
   return recruiterList(inv).slice(1).join(' / ');
 }
 
-/** Invoice amount for whichever contract type applies. */
+/**
+ * Invoice amount for whichever contract type applies. Uses the same live
+ * derivation as the rest of the app (getInvoiceAmount), NOT the stored
+ * contingent.invoiceAmount / retained.invoiceAmount fields — those are only
+ * populated once at form extraction time and go stale the moment someone
+ * edits compensation fields afterward (e.g. switching Fee Basis to
+ * "Base + Bonus", changing base salary, bonus, or fee %). Deriving live here
+ * keeps the tracker in sync with what's actually shown/sent for the invoice.
+ */
 function invoiceAmount(inv: PlacementInvoice): number | '' {
-  if (inv.contractType === 'contingent') return inv.contingent.invoiceAmount;
-  if (inv.contractType === 'retained')   return inv.retained.invoiceAmount;
-  return '';
+  if (inv.contractType !== 'contingent' && inv.contractType !== 'retained') return '';
+  return getInvoiceAmount(inv);
 }
 
 export const TRACKER_COLUMNS: TrackerColumn[] = [
@@ -138,8 +145,10 @@ export const TRACKER_COLUMNS: TrackerColumn[] = [
     value: (inv) => inv.contractType === 'contingent' && inv.contingent.feeBasis === 'base_plus_bonus'
       ? inv.contingent.year1Bonus : '' },
   // O
+  // O - derived live (base [+ bonus]), not the stale extraction-time field,
+  // so a later fee-basis / base / bonus edit shows up here too.
   { header: 'Total Billable Comp',
-    value: (inv) => inv.contractType === 'contingent' ? inv.contingent.totalCompensation : '' },
+    value: (inv) => inv.contractType === 'contingent' ? getContingentBreakdown(inv).totalCompensation : '' },
   // P - stored as a fraction (0.25) to match the column's percent format
   { header: 'Fee %',
     value: (inv) => inv.contractType === 'contingent'
@@ -190,10 +199,6 @@ export function buildTrackerRecord(
 export function summariseTrackerRow(invoice: PlacementInvoice): string {
   const candidate = invoice.candidateFullName || '(no candidate name)';
   const bank      = invoice.institutionName    || '(no bank)';
-  const amount    = invoice.contractType === 'contingent'
-    ? invoice.contingent.invoiceAmount
-    : invoice.contractType === 'retained'
-      ? invoice.retained.invoiceAmount
-      : 0;
+  const amount    = invoiceAmount(invoice) || 0;
   return `${candidate} -> ${bank} (${formatCurrency(amount)})`;
 }
