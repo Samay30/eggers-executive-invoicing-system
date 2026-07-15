@@ -22,7 +22,7 @@ import {
   checkPlacementHired,
   getPlacement,
   getJob,
-  getPersonWithRetry,
+  getPerson,
   getCompany,
 } from '@/lib/loxo';
 import { mapLoxoToInvoice } from '@/lib/loxoMapper';
@@ -31,13 +31,6 @@ import { sendMail } from '@/lib/mailer';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-// This route loops over every recent placement, and each new one chains
-// several external calls (Loxo placement/job/person/company, a Graph
-// read+write, an email send). That adds up fast, and with no override
-// Vercel's default function timeout can kill the request silently — before
-// any notification for that run ever goes out. Widening it here costs
-// nothing on a run that finishes quickly.
-export const maxDuration = 60;
 
 const NOTIFY_TO  = (process.env.PLACEMENT_NOTIFY_TO || 'adrianr@eggersesearch.com').trim();
 const APP_URL    = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').trim();
@@ -134,49 +127,22 @@ async function runScan() {
     const existing = byId.get(p.id);
 
     if (!existing) {
-      // The placements LIST response already embeds a candidate/institution
-      // name on most tenants (p.person / p.job.company) — use that as an
-      // immediate fallback so a Adrian notification can go out even if the
-      // deeper detail fetch below fails (e.g. Loxo rate-limited/down). Without
-      // this, a single failed getPlacement()/getJob()/getCompany() call meant
-      // NO email at all for that placement, with nothing logged as user-facing.
-      const listCandidate   = p.person?.full_name ?? p.person?.name ?? '';
-      const listInstitution = p.job?.company?.name ?? p.company?.name ?? '';
+      // Brand-new placement — build a full draft (mirrors the webhook).
+      const placement = await getPlacement(p.id);
+      const jobId = placement.job_id;
+      const job = jobId ? await getJob(jobId).catch(() => null) : null;
+      const companyId = job?.company_id;
+      const [person, company] = await Promise.all([
+        placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
+        companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
+      ]);
 
-      let invoiceData: Partial<import('@/lib/types').PlacementInvoice> | null = null;
-      let candidateFullName = listCandidate;
-      let institutionName   = listInstitution;
-
-      try {
-        // Brand-new placement — build a full draft (mirrors the webhook).
-        const placement = await getPlacement(p.id);
-        const jobId = placement.job_id;
-        const job = jobId ? await getJob(jobId).catch(() => null) : null;
-        const companyId = job?.company_id;
-        const personId = placement.person_id ?? placement.person?.id;
-        const [person, company] = await Promise.all([
-          personId ? getPersonWithRetry(personId) : Promise.resolve(null),
-          companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
-        ]);
-
-        invoiceData = mapLoxoToInvoice(
-          placement,
-          job     ?? { id: 0, company_id: 0 },
-          person  ?? { id: 0 },
-          company ?? { id: 0 },
-        );
-        // Prefer the freshly-fetched detail, but never downgrade to blank if
-        // the detail fetch came back thinner than what the list already had.
-        candidateFullName = invoiceData.candidateFullName || listCandidate;
-        institutionName   = invoiceData.institutionName   || listInstitution;
-      } catch (err) {
-        console.warn(
-          `[loxo/scan] full detail fetch failed for placement ${p.id} — ` +
-          `notifying with list data only (candidate/institution may be blank ` +
-          `until this is refreshed from Loxo later):`,
-          err instanceof Error ? err.message : err,
-        );
-      }
+      const invoiceData = mapLoxoToInvoice(
+        placement,
+        job     ?? { id: 0, company_id: 0 },
+        person  ?? { id: 0 },
+        company ?? { id: 0 },
+      );
 
       const draft: Draft = {
         id:                `loxo_${p.id}`,
@@ -184,15 +150,15 @@ async function runScan() {
         source:            'loxo_scan',
         status:            'pending',
         createdAt:         new Date().toISOString(),
-        candidateFullName,
-        institutionName,
-        recruiter:         invoiceData?.recruiters?.[0]?.name ?? '',
-        officialStartDate: invoiceData?.officialStartDate ?? '',
+        candidateFullName: invoiceData.candidateFullName ?? '',
+        institutionName:   invoiceData.institutionName   ?? '',
+        recruiter:         invoiceData.recruiters?.[0]?.name ?? '',
+        officialStartDate: invoiceData.officialStartDate ?? '',
         invoiceAmount:
-          invoiceData?.contractType === 'contingent'
-            ? invoiceData?.contingent?.invoiceAmount ?? 0
-            : invoiceData?.retained?.invoiceAmount    ?? 0,
-        invoiceData: (invoiceData as unknown as Record<string, unknown>) ?? {},
+          invoiceData.contractType === 'contingent'
+            ? invoiceData.contingent?.invoiceAmount ?? 0
+            : invoiceData.retained?.invoiceAmount   ?? 0,
+        invoiceData: invoiceData as unknown as Record<string, unknown>,
       };
       next.push(draft);
       byId.set(p.id, draft);
