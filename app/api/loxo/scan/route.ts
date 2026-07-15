@@ -22,7 +22,7 @@ import {
   checkPlacementHired,
   getPlacement,
   getJob,
-  getPerson,
+  getPersonWithRetry,
   getCompany,
 } from '@/lib/loxo';
 import { mapLoxoToInvoice } from '@/lib/loxoMapper';
@@ -133,7 +133,7 @@ async function runScan() {
       const job = jobId ? await getJob(jobId).catch(() => null) : null;
       const companyId = job?.company_id;
       const [person, company] = await Promise.all([
-        placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
+        placement.person_id ? getPersonWithRetry(placement.person_id) : Promise.resolve(null),
         companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
       ]);
 

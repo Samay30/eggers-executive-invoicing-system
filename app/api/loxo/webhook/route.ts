@@ -9,7 +9,7 @@
 //   4. Save to loxo_drafts.json in OneDrive so it appears in the sidebar
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getPlacement, getJob, getPerson, getCompany } from '@/lib/loxo';
+import { getPlacement, getJob, getPersonWithRetry, getCompany } from '@/lib/loxo';
 import { mapLoxoToInvoice } from '@/lib/loxoMapper';
 import { readLoxoDrafts, writeLoxoDrafts } from '@/lib/graph';
 import { sendMail } from '@/lib/mailer';
@@ -104,10 +104,7 @@ export async function POST(request: NextRequest) {
 
     const [person, company] = await Promise.all([
       placement.person_id
-        ? getPerson(placement.person_id).catch((err) => {
-            console.warn(`[loxo/webhook] getPerson failed: ${err.message}`);
-            return null;
-          })
+        ? getPersonWithRetry(placement.person_id)
         : Promise.resolve(null),
       companyId
         ? getCompany(companyId).catch((err) => {

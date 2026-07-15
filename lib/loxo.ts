@@ -97,6 +97,35 @@ export async function getPerson(id: number): Promise<LoxoPerson> {
   return loxoGet<LoxoPerson>(`people/${id}`);
 }
 
+// getPerson, but tolerant of the transient failures that happen right when
+// a placement flips to Hired (Loxo's person record can 404/momentarily fail
+// to load for a second or two while things settle). Without this, a single
+// failed lookup meant the "new placement" email fell all the way back to
+// "Placement #<id>" instead of the candidate's name, with no second chance.
+// Retries a few times with a short backoff before giving up for real.
+export async function getPersonWithRetry(
+  id: number,
+  attempts = 3,
+  delayMs = 1500,
+): Promise<LoxoPerson | null> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await getPerson(id);
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  console.warn(
+    `[loxo] getPerson(${id}) failed after ${attempts} attempts:`,
+    lastErr instanceof Error ? lastErr.message : lastErr,
+  );
+  return null;
+}
+
 export async function getCompany(id: number): Promise<LoxoCompany> {
   return loxoGet<LoxoCompany>(`companies/${id}`);
 }
