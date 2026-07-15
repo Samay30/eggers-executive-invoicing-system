@@ -144,14 +144,22 @@ async function runScan() {
         company ?? { id: 0 },
       );
 
+      // Fallbacks straight from the placement list item (`p`), which Loxo
+      // already returns for free from listPlacements() — no extra API calls.
+      // Covers both: getPerson/getCompany failing outright, AND
+      // mapLoxoToInvoice producing an empty string (its `??` chain won't
+      // catch that, since '' is not null/undefined).
+      const candidateFallback   = p.person?.full_name || p.person?.name || '';
+      const institutionFallback = p.company?.name || p.job?.company?.name || '';
+
       const draft: Draft = {
         id:                `loxo_${p.id}`,
         placementId:       p.id,
         source:            'loxo_scan',
         status:            'pending',
         createdAt:         new Date().toISOString(),
-        candidateFullName: invoiceData.candidateFullName ?? '',
-        institutionName:   invoiceData.institutionName   ?? '',
+        candidateFullName: invoiceData.candidateFullName || candidateFallback,
+        institutionName:   invoiceData.institutionName   || institutionFallback,
         recruiter:         invoiceData.recruiters?.[0]?.name ?? '',
         officialStartDate: invoiceData.officialStartDate ?? '',
         invoiceAmount:
