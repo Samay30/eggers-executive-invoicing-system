@@ -32,7 +32,7 @@ import { sendMail } from '@/lib/mailer';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const NOTIFY_TO  = (process.env.PLACEMENT_NOTIFY_TO || 'samayb@eggersesearch.com').trim();
+const NOTIFY_TO  = (process.env.PLACEMENT_NOTIFY_TO || 'adrianr@eggersesearch.com').trim();
 const APP_URL    = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').trim();
 const LOOKBACK_DAYS = Math.max(1, Math.min(30, Number(process.env.SCAN_LOOKBACK_DAYS || '3')));
 
@@ -52,16 +52,8 @@ async function notifyNewPlacement(args: {
   const deepLink = APP_URL
     ? `${APP_URL.replace(/\/$/, '')}/invoices?placement=${args.placementId}#loxo-placements`
     : '';
-  const hasName     = !!(args.candidate && args.candidate.trim());
-  const candidate   = hasName ? args.candidate.trim() : `Placement #${args.placementId}`;
+  const candidate   = args.candidate   || `Placement #${args.placementId}`;
   const institution = args.institution || 'a client bank';
-
-  // Always include the placement number in the subject. Add the candidate
-  // name in front of it when we actually have one — otherwise just the
-  // "Placement #N" fallback (which already contains the number).
-  const subject = hasName
-    ? `New Loxo placement — ${candidate} (Placement #${args.placementId})`
-    : `New Loxo placement — ${candidate}`;
 
   const html =
     `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;">` +
@@ -76,7 +68,7 @@ async function notifyNewPlacement(args: {
       : `<p>Open the Invoice Portal and check the Loxo Placements section to review it.</p>`) +
     `</div>`;
 
-  await sendMail({ to: NOTIFY_TO, subject, html });
+  await sendMail({ to: NOTIFY_TO, subject: `New Loxo placement — ${candidate}`, html });
 }
 
 // Authorize: a signed-in user, a Vercel Cron invocation, or a matching
@@ -137,14 +129,11 @@ async function runScan() {
     if (!existing) {
       // Brand-new placement — build a full draft (mirrors the webhook).
       const placement = await getPlacement(p.id);
-      // Same nested fallback as elsewhere — Loxo's detail record often
-      // carries job/person under job.id / person.id, not a flat job_id.
-      const jobId = placement.job_id ?? placement.job?.id;
+      const jobId = placement.job_id;
       const job = jobId ? await getJob(jobId).catch(() => null) : null;
-      const companyId = job?.company_id ?? placement.job?.company?.id;
-      const personId = placement.person_id ?? placement.person?.id;
+      const companyId = job?.company_id;
       const [person, company] = await Promise.all([
-        personId ? getPerson(personId).catch(() => null) : Promise.resolve(null),
+        placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
         companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
       ]);
 

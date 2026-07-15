@@ -29,11 +29,6 @@ export function mapLoxoToInvoice(
   // job carries no owners) fall back to owner/split data on the placement
   // itself, which is where Loxo records the split owners.
   const pAny = placement as unknown as Record<string, any>;
-  // placement.person.name / placement.job.company.name are always present
-  // on the placement record itself (unlike the separate getPerson/getJob/
-  // getCompany detail calls, which can fail or come back thin) — used below
-  // as guaranteed fallbacks for candidate name and institution name.
-  const placementAny = placement as unknown as { person?: { name?: string }; job?: { company?: { name?: string } } };
   let recruiterSource: any[] = (job.job_owners ?? []) as any[];
   if (recruiterSource.length === 0) {
     const splitOwners = (pAny.splits ?? pAny.owners ?? pAny.recruiters ?? [])
@@ -47,11 +42,7 @@ export function mapLoxoToInvoice(
   })).filter((r: { name: string; email: string }) => r.name || r.email);
 
   // Client / bank
-  // company.name comes from the separate getCompany() detail call, which
-  // depends on job.company_id resolving correctly. placement.job.company.name
-  // is always present on the placement record itself — use it as a
-  // guaranteed fallback.
-  inv.institutionName = company.name ?? placementAny.job?.company?.name ?? '';
+  inv.institutionName = company.name ?? '';
   inv.bankHoldingName = company.parent_company_name ?? '';
 
   const addr = company.company_addresses?.[0];
@@ -83,15 +74,9 @@ export function mapLoxoToInvoice(
   }));
 
   // Candidate
-  // person.full_name / first_name+last_name come from the separate
-  // getPerson() detail call, which can fail or come back thin. The
-  // placement record itself always carries person.name — use it as a
-  // guaranteed fallback so the name never silently drops to blank.
   inv.candidateFullName =
     person.full_name ??
-    (`${person.first_name ?? ''} ${person.last_name ?? ''}`.trim() || undefined) ??
-    placementAny.person?.name ??
-    '';
+    `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim();
 
   const personAny = person as unknown as Record<string, any>;
   const prevProfile = (person.person_job_profiles ?? []).find((p) => !p.current)
