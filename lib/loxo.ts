@@ -9,7 +9,9 @@ const BASE        = `https://pod4.app.loxo.co/api/${AGENCY_SLUG}`;
 export interface LoxoPlacement {
   id:                    number;
   job_id?:               number;   // Optional — not always present on the detail record
-  person_id?:            number;   // Optional — guard before use
+  person_id?:            number;   // Optional — often absent; use `person?.id` fallback
+  job?:                  { id?: number; title?: string };
+  person?:               { id?: number; name?: string; full_name?: string };
   start_date?:           string;
   end_date?:             string;
   salary?:               number;

@@ -99,8 +99,11 @@ export async function POST(request: NextRequest) {
   try {
     const placement = await getPlacement(placementId);
 
-    // job_id is optional — guard before calling getJob to avoid a 404 crash
-    const jobId = placement.job_id;
+    // job_id is optional — guard before calling getJob to avoid a 404 crash.
+    // Loxo's placement detail record often nests the job under `job.id`
+    // rather than (or in addition to) a flat `job_id` — same fallback the
+    // other loxo routes (historical, placements, generate, inspect) use.
+    const jobId = placement.job_id ?? placement.job?.id;
     const job = jobId
       ? await getJob(jobId).catch((err) => {
           console.warn(`[loxo/webhook] getJob(${jobId}) failed: ${err.message} — continuing`);
@@ -111,8 +114,8 @@ export async function POST(request: NextRequest) {
     const companyId = job?.company_id;
 
     const [person, company] = await Promise.all([
-      placement.person_id
-        ? getPerson(placement.person_id).catch((err) => {
+      (placement.person_id ?? placement.person?.id)
+        ? getPerson((placement.person_id ?? placement.person?.id)!).catch((err) => {
             console.warn(`[loxo/webhook] getPerson failed: ${err.message}`);
             return null;
           })

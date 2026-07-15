@@ -137,11 +137,14 @@ async function runScan() {
     if (!existing) {
       // Brand-new placement — build a full draft (mirrors the webhook).
       const placement = await getPlacement(p.id);
-      const jobId = placement.job_id;
+      // Same nested fallback as elsewhere — Loxo's detail record often
+      // carries job/person under job.id / person.id, not a flat job_id.
+      const jobId = placement.job_id ?? placement.job?.id;
       const job = jobId ? await getJob(jobId).catch(() => null) : null;
       const companyId = job?.company_id;
+      const personId = placement.person_id ?? placement.person?.id;
       const [person, company] = await Promise.all([
-        placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
+        personId ? getPerson(personId).catch(() => null) : Promise.resolve(null),
         companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
       ]);
 
