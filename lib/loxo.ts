@@ -10,7 +10,7 @@ export interface LoxoPlacement {
   id:                    number;
   job_id?:               number;   // Optional — not always present on the detail record
   person_id?:            number;   // Optional — often absent; use `person?.id` fallback
-  job?:                  { id?: number; title?: string };
+  job?:                  { id?: number; title?: string; company?: { id?: number; name?: string } };
   person?:               { id?: number; name?: string; full_name?: string };
   start_date?:           string;
   end_date?:             string;

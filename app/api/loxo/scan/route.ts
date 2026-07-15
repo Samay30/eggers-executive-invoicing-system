@@ -141,7 +141,7 @@ async function runScan() {
       // carries job/person under job.id / person.id, not a flat job_id.
       const jobId = placement.job_id ?? placement.job?.id;
       const job = jobId ? await getJob(jobId).catch(() => null) : null;
-      const companyId = job?.company_id;
+      const companyId = job?.company_id ?? placement.job?.company?.id;
       const personId = placement.person_id ?? placement.person?.id;
       const [person, company] = await Promise.all([
         personId ? getPerson(personId).catch(() => null) : Promise.resolve(null),
