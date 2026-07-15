@@ -52,8 +52,16 @@ async function notifyNewPlacement(args: {
   const deepLink = APP_URL
     ? `${APP_URL.replace(/\/$/, '')}/invoices?placement=${args.placementId}#loxo-placements`
     : '';
-  const candidate   = args.candidate   || `Placement #${args.placementId}`;
+  const hasName     = !!(args.candidate && args.candidate.trim());
+  const candidate   = hasName ? args.candidate.trim() : `Placement #${args.placementId}`;
   const institution = args.institution || 'a client bank';
+
+  // Always include the placement number in the subject. Add the candidate
+  // name in front of it when we actually have one — otherwise just the
+  // "Placement #N" fallback (which already contains the number).
+  const subject = hasName
+    ? `New Loxo placement — ${candidate} (Placement #${args.placementId})`
+    : `New Loxo placement — ${candidate}`;
 
   const html =
     `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;">` +
@@ -68,7 +76,7 @@ async function notifyNewPlacement(args: {
       : `<p>Open the Invoice Portal and check the Loxo Placements section to review it.</p>`) +
     `</div>`;
 
-  await sendMail({ to: NOTIFY_TO, subject: `New Loxo placement — ${candidate}`, html });
+  await sendMail({ to: NOTIFY_TO, subject, html });
 }
 
 // Authorize: a signed-in user, a Vercel Cron invocation, or a matching
