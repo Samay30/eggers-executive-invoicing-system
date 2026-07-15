@@ -100,16 +100,19 @@ export async function getPerson(id: number): Promise<LoxoPerson> {
   return loxoGet<LoxoPerson>(`people/${id}`);
 }
 
-// getPerson, but tolerant of the transient failures that happen right when
-// a placement flips to Hired (Loxo's person record can 404/momentarily fail
-// to load for a second or two while things settle). Without this, a single
-// failed lookup meant the "new placement" email fell all the way back to
-// "Placement #<id>" instead of the candidate's name, with no second chance.
-// Retries a few times with a short backoff before giving up for real.
+// getPerson, but tolerant of one transient failure (Loxo occasionally blips
+// for a second right when a placement flips to Hired). Kept deliberately
+// CHEAP: only one retry, with a short delay — this runs inside serverless
+// functions (webhook + scan routes) that have no extended timeout configured
+// in vercel.json, so a slow/repeated retry loop can silently blow the
+// platform's default timeout and kill the whole request before the
+// notification email is ever sent. If the lookup genuinely fails (bad ID,
+// permissions, etc. — not just a blip), retrying more wouldn't help anyway;
+// it just falls back to the placement number, same as before.
 export async function getPersonWithRetry(
   id: number,
-  attempts = 3,
-  delayMs = 1500,
+  attempts = 2,
+  delayMs = 300,
 ): Promise<LoxoPerson | null> {
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {

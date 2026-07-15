@@ -31,6 +31,13 @@ import { sendMail } from '@/lib/mailer';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+// This route loops over every recent placement, and each new one chains
+// several external calls (Loxo placement/job/person/company, a Graph
+// read+write, an email send). That adds up fast, and with no override
+// Vercel's default function timeout can kill the request silently — before
+// any notification for that run ever goes out. Widening it here costs
+// nothing on a run that finishes quickly.
+export const maxDuration = 60;
 
 const NOTIFY_TO  = (process.env.PLACEMENT_NOTIFY_TO || 'adrianr@eggersesearch.com').trim();
 const APP_URL    = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').trim();

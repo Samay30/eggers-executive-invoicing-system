@@ -16,6 +16,12 @@ import { sendMail } from '@/lib/mailer';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+// This route chains several external calls (Loxo placement/job/person/company
+// fetches, a Graph read+write for the draft file, then an email send). With
+// no override, Vercel's default function timeout can be tight enough that a
+// slow step silently kills the request before the notification email ever
+// sends. Widening it here costs nothing on a run that finishes quickly.
+export const maxDuration = 30;
 
 // Who gets the "new placement" notification, and the base URL used to build
 // the deep link back into the portal's Loxo Placements section.
