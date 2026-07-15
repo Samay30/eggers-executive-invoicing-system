@@ -42,7 +42,7 @@ export function mapLoxoToInvoice(
   })).filter((r: { name: string; email: string }) => r.name || r.email);
 
   // Client / bank
-  inv.institutionName = company.name || '';
+  inv.institutionName = company.name ?? '';
   inv.bankHoldingName = company.parent_company_name ?? '';
 
   const addr = company.company_addresses?.[0];
@@ -74,14 +74,8 @@ export function mapLoxoToInvoice(
   }));
 
   // Candidate
-  // NOTE: uses `||`, not `??` — when getPerson() fails upstream and the
-  // caller passes a bare fallback like `{ id: 0 }`, full_name/first_name/
-  // last_name are all undefined, so the trim() below evaluates to '' rather
-  // than undefined. `??` would let that empty string through as if it were
-  // a valid name; `||` correctly keeps falling through to later fallbacks
-  // (e.g. the placement-list-item name in route.ts).
   inv.candidateFullName =
-    person.full_name ||
+    person.full_name ??
     `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim();
 
   const personAny = person as unknown as Record<string, any>;

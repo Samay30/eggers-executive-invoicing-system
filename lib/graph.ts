@@ -18,11 +18,8 @@ interface TokenResponse {
 let cachedToken: string | null = null;
 let tokenExpiry: number        = 0;
 
-// forceRefresh=true skips the cache entirely — used when a call comes back
-// 401 with an already-expired token, so we don't keep serving the same
-// stale token to every subsequent request until a cold start happens.
-export async function getAccessToken(forceRefresh = false): Promise<string> {
-  if (!forceRefresh && cachedToken && Date.now() < tokenExpiry) return cachedToken;
+export async function getAccessToken(): Promise<string> {
+  if (cachedToken && Date.now() < tokenExpiry) return cachedToken;
 
   const tenantId     = process.env.AZURE_TENANT_ID;
   const clientId     = process.env.AZURE_CLIENT_ID;
@@ -48,52 +45,13 @@ export async function getAccessToken(forceRefresh = false): Promise<string> {
 
   if (!res.ok) {
     const err = await res.text();
-    // Don't leave a bad/expired token sitting in the cache if refresh fails.
-    cachedToken = null;
-    tokenExpiry = 0;
     throw new Error(`Token request failed: ${err}`);
   }
 
   const data: TokenResponse = await res.json();
   cachedToken = data.access_token;
-  // Wider safety buffer (5 min) than before (60s) — gives more headroom
-  // against clock drift and slow request chains before Graph itself would
-  // consider the token expired.
-  tokenExpiry = Date.now() + (data.expires_in - 300) * 1000;
+  tokenExpiry = Date.now() + (data.expires_in - 60) * 1000;
   return cachedToken;
-}
-
-function isAuthError(status: number, bodyText: string): boolean {
-  if (status !== 401) return false;
-  return /InvalidAuthenticationToken|Lifetime validation failed|token is expired/i.test(bodyText);
-}
-
-/**
- * Authenticated fetch with automatic one-time retry on an expired/invalid
- * token. This is what fixes the "works for a while, then every Graph call
- * fails with InvalidAuthenticationToken" failure mode: instead of trusting
- * the in-memory expiry timer alone, we also react to what Graph itself
- * says and force a fresh token + single retry before giving up.
- */
-async function authedFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  let token = await getAccessToken();
-  let res = await fetch(url, {
-    ...init,
-    headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` },
-  });
-
-  if (res.status === 401) {
-    const bodyText = await res.clone().text().catch(() => '');
-    if (isAuthError(res.status, bodyText)) {
-      token = await getAccessToken(true); // force a brand-new token
-      res = await fetch(url, {
-        ...init,
-        headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` },
-      });
-    }
-  }
-
-  return res;
 }
 
 // ── OneDrive file listing ─────────────────────────────────────────────
@@ -156,7 +114,8 @@ interface GraphItem {
 }
 
 async function graphGet(endpoint: string): Promise<GraphItem[]> {
-  const res = await authedFetch(endpoint);
+  const token = await getAccessToken();
+  const res   = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
   if (!res.ok) {
     const err = await res.text();
     throw new Error(`Graph GET ${endpoint} failed: ${res.status} ${err}`);
@@ -245,8 +204,12 @@ export async function listInvoiceFiles(): Promise<OneDriveFile[]> {
  * Returns an ArrayBuffer suitable for passing to XLSX.read().
  */
 export async function downloadFile(fileId: string): Promise<ArrayBuffer> {
+  const token    = await getAccessToken();
   const endpoint = `${buildDriveBaseEndpoint()}/items/${fileId}/content`;
-  const res = await authedFetch(endpoint);
+
+  const res = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
 
   if (!res.ok) {
     const err = await res.text();
@@ -285,8 +248,12 @@ function buildLogPathEndpoint(): string {
  * Throws on any other error (auth, network, malformed JSON, etc).
  */
 export async function readLogFile(): Promise<unknown[]> {
+  const token    = await getAccessToken();
   const endpoint = `${buildLogPathEndpoint()}:/content`;
-  const res = await authedFetch(endpoint);
+
+  const res = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
 
   // First-run case: log file hasn't been created yet → empty log
   if (res.status === 404) return [];
@@ -319,12 +286,17 @@ export async function readLogFile(): Promise<unknown[]> {
  * single request — perfect for our case.
  */
 export async function writeLogFile(entries: unknown[]): Promise<void> {
+  const token    = await getAccessToken();
   const endpoint = `${buildLogPathEndpoint()}:/content`;
+
   const body = JSON.stringify(entries, null, 2);
 
-  const res = await authedFetch(endpoint, {
+  const res = await fetch(endpoint, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
     body,
   });
 
@@ -369,6 +341,7 @@ export async function appendTrackerRow(
     throw new Error('Tracker not configured: set TRACKER_DRIVE_ID and TRACKER_FILE_ID.');
   }
 
+  const token = await getAccessToken();
   const table = process.env.TRACKER_TABLE;
 
   // ── Preferred: write into a formatted table by NAME ──────────────
@@ -379,7 +352,7 @@ export async function appendTrackerRow(
   // When the table spans all the data, the new row lands at the true bottom.
   if (table) {
     const colsEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/columns?$select=name`;
-    const colsRes = await authedFetch(colsEndpoint);
+    const colsRes = await fetch(colsEndpoint, { headers: { Authorization: `Bearer ${token}` } });
     if (!colsRes.ok) {
       const err = await colsRes.text();
       throw new Error(`Tracker table columns read failed (table "${table}"): ${colsRes.status} ${err}`);
@@ -403,9 +376,9 @@ export async function appendTrackerRow(
     }
 
     const addEndpoint = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}/rows/add`;
-    const addRes = await authedFetch(addEndpoint, {
+    const addRes = await fetch(addEndpoint, {
       method:  'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ values: [rowValues] }),
     });
     if (!addRes.ok) {
@@ -422,7 +395,9 @@ export async function appendTrackerRow(
   // 1) Read the header row (row 1) so we can align values to the file's own
   //    column names. This makes the write tolerant of column order, missing
   //    fields, and code/file drift -- we only fill columns that exist.
-  const headerRes = await authedFetch(`${wsBase}/range(address='A1:AZ1')`);
+  const headerRes = await fetch(`${wsBase}/range(address='A1:AZ1')`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   if (!headerRes.ok) {
     const err = await headerRes.text();
     throw new Error(`Tracker header read failed (sheet "${sheet}"): ${headerRes.status} ${err}`);
@@ -437,7 +412,9 @@ export async function appendTrackerRow(
 
   // 2) Find the next free row from the used range (true bottom of the sheet,
   //    regardless of where any formatted table ends).
-  const usedRes = await authedFetch(`${wsBase}/usedRange(valuesOnly=true)?$select=address,rowCount`);
+  const usedRes = await fetch(`${wsBase}/usedRange(valuesOnly=true)?$select=address,rowCount`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   if (!usedRes.ok) {
     const err = await usedRes.text();
     throw new Error(`Tracker usedRange read failed: ${usedRes.status} ${err}`);
@@ -469,9 +446,9 @@ export async function appendTrackerRow(
   // 4) Write the single row at the next free row.
   const endCol = columnLetter(headers.length);
   const target = `A${nextRow}:${endCol}${nextRow}`;
-  const writeRes = await authedFetch(`${wsBase}/range(address='${target}')`, {
+  const writeRes = await fetch(`${wsBase}/range(address='${target}')`, {
     method:  'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ values: [rowValues] }),
   });
   if (!writeRes.ok) {
@@ -549,19 +526,23 @@ export async function upsertTrackerRow(
     throw new Error('Tracker not configured: set TRACKER_DRIVE_ID and TRACKER_FILE_ID.');
   }
 
+  const token  = await getAccessToken();
+
   // ── Preferred: locate + update the row INSIDE the formatted table ──
   // The append path writes via TRACKER_TABLE, so the resend update must read
   // and patch the SAME table — otherwise it would scan a worksheet by name
   // (which may not exist / not be the table's sheet) and silently fail.
   const table = process.env.TRACKER_TABLE;
   if (table) {
-    return upsertTrackerRowInTable(driveId, fileId, table, record);
+    return upsertTrackerRowInTable(driveId, fileId, table, token, record);
   }
 
   const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheet)}`;
 
   // Read the whole used range (headers + data) so we can locate the row.
-  const usedRes = await authedFetch(`${wsBase}/usedRange(valuesOnly=true)?$select=address,values`);
+  const usedRes = await fetch(`${wsBase}/usedRange(valuesOnly=true)?$select=address,values`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   if (!usedRes.ok) {
     const err = await usedRes.text();
     throw new Error(`Tracker usedRange read failed: ${usedRes.status} ${err}`);
@@ -618,9 +599,9 @@ export async function upsertTrackerRow(
 
   const endCol = columnLetter(headers.length);
   const target = `A${matchRow}:${endCol}${matchRow}`;
-  const writeRes = await authedFetch(`${wsBase}/range(address='${target}')`, {
+  const writeRes = await fetch(`${wsBase}/range(address='${target}')`, {
     method:  'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ values: [newRow] }),
   });
   if (!writeRes.ok) {
@@ -638,11 +619,14 @@ async function upsertTrackerRowInTable(
   driveId: string,
   fileId:  string,
   table:   string,
+  token:   string,
   record:  Record<string, string | number | boolean | null>,
 ): Promise<string> {
   const tBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/tables/${encodeURIComponent(table)}`;
 
-  const hdrRes = await authedFetch(`${tBase}/headerRowRange?$select=values`);
+  const hdrRes = await fetch(`${tBase}/headerRowRange?$select=values`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   if (!hdrRes.ok) {
     throw new Error(`Tracker table header read failed (table "${table}"): ${hdrRes.status} ${await hdrRes.text()}`);
   }
@@ -651,7 +635,9 @@ async function upsertTrackerRowInTable(
     .map((h) => (h == null ? '' : String(h)));
   if (headers.length === 0) throw new Error(`Tracker table "${table}" has no header row.`);
 
-  const bodyRes = await authedFetch(`${tBase}/dataBodyRange?$select=address,values`);
+  const bodyRes = await fetch(`${tBase}/dataBodyRange?$select=address,values`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   if (!bodyRes.ok) {
     throw new Error(`Tracker table data read failed (table "${table}"): ${bodyRes.status} ${await bodyRes.text()}`);
   }
@@ -712,9 +698,9 @@ async function upsertTrackerRowInTable(
   const target    = `${startCol}${targetRow}:${endCol}${targetRow}`;
 
   const wsBase = `${GRAPH_BASE}/drives/${driveId}/items/${fileId}/workbook/worksheets/${encodeURIComponent(sheetName)}`;
-  const writeRes = await authedFetch(`${wsBase}/range(address='${target}')`, {
+  const writeRes = await fetch(`${wsBase}/range(address='${target}')`, {
     method:  'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ values: [newRow] }),
   });
   if (!writeRes.ok) {
@@ -746,8 +732,9 @@ function buildLoxoDraftsEndpoint(): string {
 }
 
 export async function readLoxoDrafts(): Promise<unknown[]> {
+  const token    = await getAccessToken();
   const endpoint = `${buildLoxoDraftsEndpoint()}:/content`;
-  const res = await authedFetch(endpoint);
+  const res = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) return [];
   if (!res.ok) { const e = await res.text(); throw new Error(`Failed to read loxo_drafts: ${e}`); }
   const text = await res.text();
@@ -757,10 +744,11 @@ export async function readLoxoDrafts(): Promise<unknown[]> {
 }
 
 export async function writeLoxoDrafts(drafts: unknown[]): Promise<void> {
+  const token    = await getAccessToken();
   const endpoint = `${buildLoxoDraftsEndpoint()}:/content`;
-  const res = await authedFetch(endpoint, {
+  const res = await fetch(endpoint, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(drafts, null, 2),
   });
   if (!res.ok) { const e = await res.text(); throw new Error(`Failed to write loxo_drafts: ${e}`); }
@@ -782,8 +770,9 @@ function buildBankDirectoryEndpoint(): string {
 }
 
 export async function readBankDirectory(): Promise<unknown[]> {
+  const token    = await getAccessToken();
   const endpoint = `${buildBankDirectoryEndpoint()}:/content`;
-  const res = await authedFetch(endpoint);
+  const res = await fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) return [];
   if (!res.ok) { const e = await res.text(); throw new Error(`Failed to read bank_directory: ${e}`); }
   const text = await res.text();
@@ -793,10 +782,11 @@ export async function readBankDirectory(): Promise<unknown[]> {
 }
 
 export async function writeBankDirectory(records: unknown[]): Promise<void> {
+  const token    = await getAccessToken();
   const endpoint = `${buildBankDirectoryEndpoint()}:/content`;
-  const res = await authedFetch(endpoint, {
+  const res = await fetch(endpoint, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(records, null, 2),
   });
   if (!res.ok) { const e = await res.text(); throw new Error(`Failed to write bank_directory: ${e}`); }
