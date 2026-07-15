@@ -10,6 +10,9 @@ export interface LoxoPlacement {
   id:                    number;
   job_id?:               number;   // Optional — not always present on the detail record
   person_id?:            number;   // Optional — guard before use
+  // Some Loxo responses nest the candidate here instead of a flat person_id.
+  // Always resolve with `placement.person_id ?? placement.person?.id`.
+  person?:               { id?: number };
   start_date?:           string;
   end_date?:             string;
   salary?:               number;

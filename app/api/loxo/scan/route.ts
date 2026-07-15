@@ -132,8 +132,9 @@ async function runScan() {
       const jobId = placement.job_id;
       const job = jobId ? await getJob(jobId).catch(() => null) : null;
       const companyId = job?.company_id;
+      const personId = placement.person_id ?? placement.person?.id;
       const [person, company] = await Promise.all([
-        placement.person_id ? getPersonWithRetry(placement.person_id) : Promise.resolve(null),
+        personId ? getPersonWithRetry(personId) : Promise.resolve(null),
         companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
       ]);
 

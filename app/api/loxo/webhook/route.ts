@@ -101,10 +101,11 @@ export async function POST(request: NextRequest) {
       : null;
 
     const companyId = job?.company_id;
+    const personId  = placement.person_id ?? placement.person?.id;
 
     const [person, company] = await Promise.all([
-      placement.person_id
-        ? getPersonWithRetry(placement.person_id)
+      personId
+        ? getPersonWithRetry(personId)
         : Promise.resolve(null),
       companyId
         ? getCompany(companyId).catch((err) => {
