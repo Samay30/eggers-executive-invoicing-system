@@ -94,6 +94,13 @@ export async function POST(request: NextRequest) {
 
   console.log('[loxo/webhook] placement_id:', placementId);
 
+  // Fetch full placement/job/person/company detail. If ANY of this fails
+  // (e.g. Loxo rate-limiting — a 429 storm on unrelated endpoints can still
+  // cause getPlacement itself to fail), we still want Adrian notified that
+  // *something* landed, rather than the whole request dying here with no
+  // draft and no email. Degrade to a bare "Placement #<id>" notification —
+  // the placement can be refreshed from Loxo later once things clear up.
+  let invoiceData: Partial<import('@/lib/types').PlacementInvoice> | null = null;
   try {
     const placement = await getPlacement(placementId);
 
@@ -121,57 +128,64 @@ export async function POST(request: NextRequest) {
         : Promise.resolve(null),
     ]);
 
-    const invoiceData = mapLoxoToInvoice(
+    invoiceData = mapLoxoToInvoice(
       placement,
       job     ?? { id: 0, company_id: 0 },
       person  ?? { id: 0 },
       company ?? { id: 0 },
     );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(
+      `[loxo/webhook] could not load full detail for placement ${placementId} ` +
+      `— sending a bare notification instead of failing silently:`, msg,
+    );
+  }
 
-    const draft = {
-      id:              `loxo_${placementId}`,
-      placementId,
-      source:          'loxo_webhook',
-      status:          'pending',
-      createdAt:       new Date().toISOString(),
-      candidateFullName:   invoiceData.candidateFullName   ?? '',
-      institutionName:     invoiceData.institutionName     ?? '',
-      recruiter:           invoiceData.recruiters?.[0]?.name ?? '',
-      officialStartDate:   invoiceData.officialStartDate   ?? '',
-      invoiceAmount:
-        invoiceData.contractType === 'contingent'
-          ? invoiceData.contingent?.invoiceAmount ?? 0
-          : invoiceData.retained?.invoiceAmount   ?? 0,
-      invoiceData,
-    };
+  const draft = {
+    id:              `loxo_${placementId}`,
+    placementId,
+    source:          'loxo_webhook',
+    status:          'pending',
+    createdAt:       new Date().toISOString(),
+    candidateFullName:   invoiceData?.candidateFullName   ?? '',
+    institutionName:     invoiceData?.institutionName     ?? '',
+    recruiter:           invoiceData?.recruiters?.[0]?.name ?? '',
+    officialStartDate:   invoiceData?.officialStartDate   ?? '',
+    invoiceAmount:
+      invoiceData?.contractType === 'contingent'
+        ? invoiceData?.contingent?.invoiceAmount ?? 0
+        : invoiceData?.retained?.invoiceAmount    ?? 0,
+    invoiceData: invoiceData ?? {},
+  };
 
+  // Saving the draft is best-effort too — a Graph/OneDrive hiccup shouldn't
+  // stop Adrian from being notified either.
+  try {
     const drafts = await readLoxoDrafts();
     const deduped = (drafts as typeof draft[]).filter(
       (d) => d.placementId !== placementId
     );
     await writeLoxoDrafts([...deduped, draft]);
-
     console.log('[loxo/webhook] draft saved for placement', placementId);
-
-    // Notify Adrian that a new placement is ready to review. Email failures
-    // must NOT fail the webhook — Loxo would otherwise retry endlessly.
-    try {
-      await notifyNewPlacement({
-        placementId,
-        candidate:   draft.candidateFullName,
-        institution: draft.institutionName,
-      });
-      console.log('[loxo/webhook] notification sent for placement', placementId);
-    } catch (notifyErr) {
-      const m = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
-      console.error('[loxo/webhook] notification failed (continuing):', m);
-    }
-
-    return NextResponse.json({ ok: true, placementId });
-
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('[loxo/webhook] failed:', msg);
-    return NextResponse.json({ error: msg }, { status: 500 });
+  } catch (draftErr) {
+    const m = draftErr instanceof Error ? draftErr.message : String(draftErr);
+    console.error('[loxo/webhook] draft save failed (continuing to notify anyway):', m);
   }
+
+  // Notify Adrian that a new placement is ready to review. Email failures
+  // must NOT fail the webhook — Loxo would otherwise retry endlessly.
+  try {
+    await notifyNewPlacement({
+      placementId,
+      candidate:   draft.candidateFullName,
+      institution: draft.institutionName,
+    });
+    console.log('[loxo/webhook] notification sent for placement', placementId);
+  } catch (notifyErr) {
+    const m = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
+    console.error('[loxo/webhook] notification failed (continuing):', m);
+  }
+
+  return NextResponse.json({ ok: true, placementId, degraded: !invoiceData });
 }

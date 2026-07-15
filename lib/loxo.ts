@@ -69,7 +69,7 @@ export interface LoxoAddress     { address_1?: string; city?: string; state?: st
 export interface LoxoCompanyPerson { name?: string; title?: string; email?: string; phone?: string; location?: string; }
 export interface LoxoDynamicField  { name?: string; slug?: string; value?: string | number | boolean; }
 
-async function loxoGet<T>(path: string): Promise<T> {
+async function loxoGet<T>(path: string, isRetry = false): Promise<T> {
   const apiKey = process.env.LOXO_API_KEY;
   if (!apiKey) throw new Error('LOXO_API_KEY is not set in environment variables.');
 
@@ -78,6 +78,20 @@ async function loxoGet<T>(path: string): Promise<T> {
     headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
     cache: 'no-store',
   });
+
+  // Loxo rate limit (429). Respect Retry-After if it sends one; otherwise
+  // wait a short fixed interval. Only ONE retry per call — if Loxo is
+  // genuinely rate-limited, hammering it again immediately just makes the
+  // limit window worse, and callers already handle a thrown error (either
+  // via their own .catch(() => null) for optional data, or by degrading to
+  // a bare-bones notification — see the webhook/scan routes).
+  if (res.status === 429 && !isRetry) {
+    const retryAfterHeader = res.headers.get('retry-after');
+    const waitMs = Math.min(5000, Math.max(500, (Number(retryAfterHeader) || 1) * 1000));
+    console.warn(`[loxo] 429 rate limited on GET /${path} — waiting ${waitMs}ms then retrying once`);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    return loxoGet<T>(path, true);
+  }
 
   if (!res.ok) {
     const err = await res.text().catch(() => res.statusText);
@@ -100,36 +114,17 @@ export async function getPerson(id: number): Promise<LoxoPerson> {
   return loxoGet<LoxoPerson>(`people/${id}`);
 }
 
-// getPerson, but tolerant of one transient failure (Loxo occasionally blips
-// for a second right when a placement flips to Hired). Kept deliberately
-// CHEAP: only one retry, with a short delay — this runs inside serverless
-// functions (webhook + scan routes) that have no extended timeout configured
-// in vercel.json, so a slow/repeated retry loop can silently blow the
-// platform's default timeout and kill the whole request before the
-// notification email is ever sent. If the lookup genuinely fails (bad ID,
-// permissions, etc. — not just a blip), retrying more wouldn't help anyway;
-// it just falls back to the placement number, same as before.
-export async function getPersonWithRetry(
-  id: number,
-  attempts = 2,
-  delayMs = 300,
-): Promise<LoxoPerson | null> {
-  let lastErr: unknown;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await getPerson(id);
-    } catch (err) {
-      lastErr = err;
-      if (i < attempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
-    }
+// getPerson, tolerant of failure — returns null instead of throwing so a
+// candidate name lookup failing (rate limit, bad ID, etc.) never takes down
+// the whole notification. loxoGet already retries once on a 429 internally,
+// so no extra retry loop is added here on top of that.
+export async function getPersonWithRetry(id: number): Promise<LoxoPerson | null> {
+  try {
+    return await getPerson(id);
+  } catch (err) {
+    console.warn(`[loxo] getPerson(${id}) failed:`, err instanceof Error ? err.message : err);
+    return null;
   }
-  console.warn(
-    `[loxo] getPerson(${id}) failed after ${attempts} attempts:`,
-    lastErr instanceof Error ? lastErr.message : lastErr,
-  );
-  return null;
 }
 
 export async function getCompany(id: number): Promise<LoxoCompany> {
