@@ -41,6 +41,13 @@ async function notifyNewPlacement(args: {
   const candidate   = args.candidate   || `Placement #${args.placementId}`;
   const institution = args.institution || 'a client bank';
 
+  // Subject shows both the candidate name and the placement number when we
+  // have a name, e.g. "New Loxo placement — John Smith (Placement #46678)".
+  // If the name didn't resolve, fall back to just the number.
+  const subject = args.candidate
+    ? `New Loxo placement — ${args.candidate} (Placement #${args.placementId})`
+    : `New Loxo placement — Placement #${args.placementId}`;
+
   const html =
     `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;">` +
     `<p>Hi Adrian,</p>` +
@@ -56,7 +63,7 @@ async function notifyNewPlacement(args: {
 
   await sendMail({
     to:      NOTIFY_TO,
-    subject: `New Loxo placement — ${candidate}`,
+    subject,
     html,
   });
 }
