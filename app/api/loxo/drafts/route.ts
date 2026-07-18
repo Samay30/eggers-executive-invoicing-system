@@ -46,9 +46,19 @@ export async function PUT(req: NextRequest) {
   }
   try {
     const drafts = await readLoxoDrafts();
-    const next = (drafts as Record<string, unknown>[]).map((d) =>
-      d.id === body.id ? { ...d, ...body.updates } : d
-    );
+    const next = (drafts as Record<string, unknown>[]).map((d) => {
+      if (d.id !== body.id) return d;
+      const merged = { ...d, ...body.updates };
+      // Stamp deletedAt server-side so the scan can tell whether a later
+      // Loxo edit happened AFTER the deletion (which restores the draft).
+      if (body.updates.deleted === true && d.deleted !== true) {
+        merged.deletedAt = new Date().toISOString();
+      }
+      if (body.updates.deleted === false) {
+        merged.deletedAt = undefined;
+      }
+      return merged;
+    });
     await writeLoxoDrafts(next);
     return NextResponse.json({ ok: true });
   } catch (err) {

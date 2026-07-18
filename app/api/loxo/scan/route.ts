@@ -52,11 +52,23 @@ function esc(s: string): string {
 
 // Same message the webhook sends — Adrian gets a link straight to the
 // Loxo Placements section (and the specific placement, once signed in).
+// Same message the webhook sends — Adrian gets a link straight to the
+// Loxo Placements section (and the specific placement, once signed in).
+// kind:
+//   'new'       → first notification for a placement
+//   'updated'   → placement changed in Loxo; the pending draft was refreshed
+//   'restored'  → placement changed after its draft was deleted; draft restored
+//   'post_submit' → placement changed AFTER the invoice was submitted/approved;
+//                   nothing was modified — needs a human look
+type NotifyKind = 'new' | 'updated' | 'restored' | 'post_submit';
+
 async function notifyNewPlacement(args: {
   placementId: number;
   candidate:   string;
   institution: string;
+  kind?:       NotifyKind;
 }): Promise<void> {
+  const kind = args.kind ?? 'new';
   const deepLink = APP_URL
     ? `${APP_URL.replace(/\/$/, '')}/invoices?placement=${args.placementId}#loxo-placements`
     : '';
@@ -66,14 +78,28 @@ async function notifyNewPlacement(args: {
   // Subject shows both the candidate name and the placement number when we
   // have a name, e.g. "New Loxo placement — John Smith (Placement #46678)".
   // If the name didn't resolve, fall back to just the number.
-  const subject = args.candidate
-    ? `New Loxo placement — ${args.candidate} (Placement #${args.placementId})`
-    : `New Loxo placement — Placement #${args.placementId}`;
+  const who = args.candidate
+    ? `${args.candidate} (Placement #${args.placementId})`
+    : `Placement #${args.placementId}`;
+  const subject =
+    kind === 'updated'     ? `Updated Loxo placement — ${who}` :
+    kind === 'restored'    ? `Loxo placement restored — ${who}` :
+    kind === 'post_submit' ? `Loxo placement changed after submission — ${who}` :
+                             `New Loxo placement — ${who}`;
+
+  const lead =
+    kind === 'updated'
+      ? `<p>This placement was <strong>updated in Loxo</strong> after its draft was created. The draft in <strong>Loxo Placements</strong> has been refreshed with the new details.</p>`
+    : kind === 'restored'
+      ? `<p>This placement was <strong>updated in Loxo</strong> after its draft had been deleted from the portal. The draft has been <strong>restored</strong> with the new details and is pending again in <strong>Loxo Placements</strong>.</p>`
+    : kind === 'post_submit'
+      ? `<p>This placement was <strong>changed in Loxo after its invoice was already submitted or approved</strong>. Nothing was modified automatically — please compare the submitted invoice against the placement in Loxo.</p>`
+      : `<p>A new placement has been made and is ready to approve in <strong>Loxo Placements</strong>.</p>`;
 
   const html =
     `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1F1F1C;max-width:560px;">` +
     `<p>Hi Adrian,</p>` +
-    `<p>A new placement has been made and is ready to approve in <strong>Loxo Placements</strong>.</p>` +
+    lead +
     `<table cellpadding="3">` +
     `<tr><td style="color:#666;padding-right:14px;">Candidate:</td><td><strong>${esc(candidate)}</strong></td></tr>` +
     `<tr><td style="color:#666;">Institution:</td><td>${esc(institution)}</td></tr>` +
@@ -110,7 +136,27 @@ type Draft = {
   invoiceData: Record<string, unknown>;
   deleted?: boolean;
   notifiedAt?: string;
+  // Set by /api/loxo/drafts when a draft is deleted — used to decide
+  // whether a later Loxo edit should restore it.
+  deletedAt?: string;
+  // Snapshot of the Loxo placement's updated_at the last time this draft
+  // was created/refreshed. Change detection compares against this so one
+  // Loxo edit produces exactly one notification, not one per scan.
+  loxoUpdatedAt?: string;
+  restoredAt?: string;
 };
+
+function ts(value: unknown): number {
+  if (typeof value !== 'string' || !value) return NaN;
+  return Date.parse(value);
+}
+
+// Loxo list/detail records aren't fully typed — pull updated_at defensively.
+function loxoUpdatedAtOf(rec: unknown): string {
+  const r = rec as Record<string, unknown> | null;
+  const v = r?.updated_at ?? r?.updatedAt;
+  return typeof v === 'string' ? v : '';
+}
 
 async function runScan() {
   const sinceMs = Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
@@ -127,9 +173,51 @@ async function runScan() {
   }
 
   const next: Draft[] = [...drafts];
-  const toNotify: Array<{ placementId: number; candidate: string; institution: string; ref: Draft }> = [];
+  const toNotify: Array<{ placementId: number; candidate: string; institution: string; ref: Draft; kind: NotifyKind }> = [];
   const errors: Array<{ placementId: number; error: string }> = [];
   let created = 0;
+  let updated = 0;
+  let restored = 0;
+
+  // Fetch the placement detail + related records and map to invoice data.
+  // Shared by the new-draft path and the refresh path.
+  async function buildPlacementData(p: (typeof recent)[number]) {
+    const placement = await getPlacement(p.id);
+    const jobId = placement.job_id;
+    const job = jobId ? await getJob(jobId).catch(() => null) : null;
+    const companyId = job?.company_id;
+    const [person, company] = await Promise.all([
+      placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
+      companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    const invoiceData = mapLoxoToInvoice(
+      placement,
+      job     ?? { id: 0, company_id: 0 },
+      person  ?? { id: 0 },
+      company ?? { id: 0 },
+    );
+
+    // Loxo quirk: the placement DETAIL record can be missing person_id /
+    // job_id even when the LIST item has the person/company nested right
+    // on it — so if the mapper came up empty, fall back to the list item.
+    const candidateFullName = invoiceData.candidateFullName || p.person?.full_name || p.person?.name || '';
+    const institutionName   = invoiceData.institutionName   || p.job?.company?.name || p.company?.name || '';
+
+    return { placement, invoiceData, candidateFullName, institutionName };
+  }
+
+  function applyInvoiceData(draft: Draft, d: Awaited<ReturnType<typeof buildPlacementData>>) {
+    draft.candidateFullName = d.candidateFullName;
+    draft.institutionName   = d.institutionName;
+    draft.recruiter         = d.invoiceData.recruiters?.[0]?.name ?? '';
+    draft.officialStartDate = d.invoiceData.officialStartDate ?? '';
+    draft.invoiceAmount     =
+      d.invoiceData.contractType === 'contingent'
+        ? d.invoiceData.contingent?.invoiceAmount ?? 0
+        : d.invoiceData.retained?.invoiceAmount   ?? 0;
+    draft.invoiceData = d.invoiceData as unknown as Record<string, unknown>;
+  }
 
   for (const p of recent) {
     // One placement failing (rate limit, transient API error) must not
@@ -148,27 +236,7 @@ async function runScan() {
 
       if (!existing) {
         // Brand-new placement — build a full draft (mirrors the webhook).
-        const placement = await getPlacement(p.id);
-        const jobId = placement.job_id;
-        const job = jobId ? await getJob(jobId).catch(() => null) : null;
-        const companyId = job?.company_id;
-        const [person, company] = await Promise.all([
-          placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
-          companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
-        ]);
-
-        const invoiceData = mapLoxoToInvoice(
-          placement,
-          job     ?? { id: 0, company_id: 0 },
-          person  ?? { id: 0 },
-          company ?? { id: 0 },
-        );
-
-        // Loxo quirk: the placement DETAIL record can be missing person_id /
-        // job_id even when the LIST item has the person/company nested right
-        // on it — so if the mapper came up empty, fall back to the list item.
-        const listPersonName  = p.person?.full_name || p.person?.name || '';
-        const listCompanyName = p.job?.company?.name || p.company?.name || '';
+        const d = await buildPlacementData(p);
 
         const draft: Draft = {
           id:                `loxo_${p.id}`,
@@ -176,30 +244,82 @@ async function runScan() {
           source:            'loxo_scan',
           status:            'pending',
           createdAt:         new Date().toISOString(),
-          candidateFullName: invoiceData.candidateFullName || listPersonName,
-          institutionName:   invoiceData.institutionName   || listCompanyName,
-          recruiter:         invoiceData.recruiters?.[0]?.name ?? '',
-          officialStartDate: invoiceData.officialStartDate ?? '',
-          invoiceAmount:
-            invoiceData.contractType === 'contingent'
-              ? invoiceData.contingent?.invoiceAmount ?? 0
-              : invoiceData.retained?.invoiceAmount   ?? 0,
-          invoiceData: invoiceData as unknown as Record<string, unknown>,
+          candidateFullName: '',
+          institutionName:   '',
+          recruiter:         '',
+          officialStartDate: '',
+          invoiceAmount:     0,
+          invoiceData:       {},
+          loxoUpdatedAt:     loxoUpdatedAtOf(d.placement) || loxoUpdatedAtOf(p) || new Date().toISOString(),
         };
+        applyInvoiceData(draft, d);
         next.push(draft);
         byId.set(p.id, draft);
         created++;
-        toNotify.push({ placementId: p.id, candidate: draft.candidateFullName, institution: draft.institutionName, ref: draft });
-      } else if (
-        existing.source === 'loxo_scan' &&
-        !existing.notifiedAt &&
-        !existing.deleted &&
-        existing.status === 'pending'
-      ) {
-        // We created this draft earlier but the notification hadn't gone out
-        // (e.g. a transient email failure). Retry it — never re-notify
-        // webhook drafts or anything already notified.
-        toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing });
+        toNotify.push({ placementId: p.id, candidate: draft.candidateFullName, institution: draft.institutionName, ref: draft, kind: 'new' });
+        continue;
+      }
+
+      // ── Existing draft: change detection ─────────────────────────────
+      // Compare Loxo's updated_at against the draft's snapshot. Loxo reuses
+      // the SAME placement record when a candidate is pulled out of Hired
+      // and re-placed with new parameters — no new ID, no webhook — so this
+      // is the only way those changes surface.
+      const listUpdated = loxoUpdatedAtOf(p);
+      let placementUpdated = listUpdated;
+      let detail: Awaited<ReturnType<typeof buildPlacementData>> | null = null;
+
+      if (!placementUpdated) {
+        // List response doesn't carry updated_at — pull the detail record.
+        detail = await buildPlacementData(p);
+        placementUpdated = loxoUpdatedAtOf(detail.placement);
+      }
+
+      const updatedMs = ts(placementUpdated);
+
+      if (existing.deleted) {
+        // Deleted drafts only come back if the placement changed AFTER the
+        // deletion. Drafts deleted before deletedAt existed stay deleted —
+        // predictable beats clever here.
+        const deletedMs = ts(existing.deletedAt);
+        if (Number.isFinite(updatedMs) && Number.isFinite(deletedMs) && updatedMs > deletedMs) {
+          detail = detail ?? await buildPlacementData(p);
+          applyInvoiceData(existing, detail);
+          existing.deleted = false;
+          existing.restoredAt = new Date().toISOString();
+          existing.status = 'pending';
+          existing.loxoUpdatedAt = placementUpdated;
+          restored++;
+          toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing, kind: 'restored' });
+        }
+      } else {
+        const baselineMs = ts(existing.loxoUpdatedAt) || ts(existing.createdAt);
+        const changed = Number.isFinite(updatedMs) && Number.isFinite(baselineMs) && updatedMs > baselineMs;
+
+        if (changed && existing.status === 'pending') {
+          // Refresh the pending draft with the new parameters and notify.
+          detail = detail ?? await buildPlacementData(p);
+          applyInvoiceData(existing, detail);
+          existing.loxoUpdatedAt = placementUpdated;
+          updated++;
+          toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing, kind: 'updated' });
+        } else if (changed) {
+          // Submitted/approved: never silently rewrite financial data that
+          // someone already acted on — alert a human instead. Snapshot the
+          // timestamp so this alerts once per Loxo edit, not every 10 min.
+          existing.loxoUpdatedAt = placementUpdated;
+          updated++;
+          toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing, kind: 'post_submit' });
+        } else if (
+          existing.source === 'loxo_scan' &&
+          !existing.notifiedAt &&
+          existing.status === 'pending'
+        ) {
+          // We created this draft earlier but the notification hadn't gone out
+          // (e.g. a transient email failure). Retry it — never re-notify
+          // webhook drafts or anything already notified.
+          toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing, kind: 'new' });
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -215,18 +335,20 @@ async function runScan() {
   for (const n of toNotify) {
     try {
       await notifyNewPlacement(n);
-      n.ref.notifiedAt = new Date().toISOString();
+      // notifiedAt marks the FIRST (new) notification only — update/restore
+      // dedup is handled by the loxoUpdatedAt snapshot.
+      if (n.kind === 'new') n.ref.notifiedAt = new Date().toISOString();
       notified++;
     } catch (err) {
       console.error('[loxo/scan] notify failed for placement', n.placementId, err instanceof Error ? err.message : err);
     }
   }
 
-  if (created > 0 || notified > 0) {
+  if (created > 0 || notified > 0 || updated > 0 || restored > 0) {
     await writeLoxoDrafts(next);
   }
 
-  return { ok: true, scanned: recent.length, created, notified, errors };
+  return { ok: true, scanned: recent.length, created, updated, restored, notified, errors };
 }
 
 // ── Forced resend (testing) ───────────────────────────────────────────
