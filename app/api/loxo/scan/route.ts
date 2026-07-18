@@ -223,6 +223,36 @@ async function runScan() {
   return { ok: true, scanned: recent.length, created, notified, errors };
 }
 
+// ── Forced resend (testing) ───────────────────────────────────────────
+// GET /api/loxo/scan?resendPlacementId=46678 forces the notification
+// email for that placement to send again, regardless of notifiedAt.
+// Uses the existing draft's data if one exists, otherwise pulls the
+// candidate/institution fresh from Loxo. Does NOT modify any drafts.
+async function forceResend(placementId: number) {
+  let candidate = '';
+  let institution = '';
+
+  const drafts = await readLoxoDrafts().catch(() => [] as Draft[]);
+  const draft = (drafts as Draft[]).find((d) => d.placementId === placementId);
+
+  if (draft) {
+    candidate   = draft.candidateFullName || '';
+    institution = draft.institutionName   || '';
+  } else {
+    const placement = await getPlacement(placementId); // throws if the ID is wrong
+    const [person, job] = await Promise.all([
+      placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
+      placement.job_id    ? getJob(placement.job_id).catch(() => null)       : Promise.resolve(null),
+    ]);
+    const company = job?.company_id ? await getCompany(job.company_id).catch(() => null) : null;
+    candidate   = person?.full_name || [person?.first_name, person?.last_name].filter(Boolean).join(' ') || '';
+    institution = company?.name || '';
+  }
+
+  await notifyNewPlacement({ placementId, candidate, institution });
+  return { ok: true, resent: placementId, candidate, institution, sentTo: NOTIFY_TO, usedDraft: !!draft };
+}
+
 async function handle(req: NextRequest) {
   if (!isAuthorized(req)) {
     return NextResponse.json({ error: 'Not authorized' }, { status: 401 });
@@ -231,6 +261,15 @@ async function handle(req: NextRequest) {
     return NextResponse.json({ error: 'LOXO_API_KEY not configured' }, { status: 500 });
   }
   try {
+    const resendParam = req.nextUrl.searchParams.get('resendPlacementId');
+    if (resendParam) {
+      const placementId = Number(resendParam);
+      if (!Number.isFinite(placementId) || placementId <= 0) {
+        return NextResponse.json({ error: `Invalid resendPlacementId: ${resendParam}` }, { status: 400 });
+      }
+      return NextResponse.json(await forceResend(placementId));
+    }
+
     const result = await runScan();
     return NextResponse.json(result);
   } catch (err) {
