@@ -32,9 +32,17 @@ import { sendMail } from '@/lib/mailer';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const NOTIFY_TO  = ('samayb@eggersesearch.com').trim();
+const NOTIFY_TO  = (process.env.PLACEMENT_NOTIFY_TO || 'adrianr@eggersesearch.com').trim();
 const APP_URL    = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').trim();
 const LOOKBACK_DAYS = Math.max(1, Math.min(30, Number(process.env.SCAN_LOOKBACK_DAYS || '3')));
+
+// Small gap between per-placement Loxo call bursts so the scan stays
+// under Loxo's rate limit instead of relying on 429 retries.
+const PLACEMENT_PACING_MS = 250;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function esc(s: string): string {
   return String(s || '')
@@ -120,68 +128,81 @@ async function runScan() {
 
   const next: Draft[] = [...drafts];
   const toNotify: Array<{ placementId: number; candidate: string; institution: string; ref: Draft }> = [];
+  const errors: Array<{ placementId: number; error: string }> = [];
   let created = 0;
 
   for (const p of recent) {
-    // Only act on placements Loxo currently reports as hired.
-    const check = await checkPlacementHired({
-      id:        p.id,
-      job_id:    p.job_id    ?? p.job?.id,
-      person_id: p.person_id ?? p.person?.id,
-    });
-    if (check.verdict === 'not_hired') continue;
+    // One placement failing (rate limit, transient API error) must not
+    // kill the whole scan — record it and move on. It'll be picked up
+    // on the next run since no draft was created for it.
+    try {
+      // Only act on placements Loxo currently reports as hired.
+      const check = await checkPlacementHired({
+        id:        p.id,
+        job_id:    p.job_id    ?? p.job?.id,
+        person_id: p.person_id ?? p.person?.id,
+      });
+      if (check.verdict === 'not_hired') continue;
 
-    const existing = byId.get(p.id);
+      const existing = byId.get(p.id);
 
-    if (!existing) {
-      // Brand-new placement — build a full draft (mirrors the webhook).
-      const placement = await getPlacement(p.id);
-      const jobId = placement.job_id;
-      const job = jobId ? await getJob(jobId).catch(() => null) : null;
-      const companyId = job?.company_id;
-      const [person, company] = await Promise.all([
-        placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
-        companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
-      ]);
+      if (!existing) {
+        // Brand-new placement — build a full draft (mirrors the webhook).
+        const placement = await getPlacement(p.id);
+        const jobId = placement.job_id;
+        const job = jobId ? await getJob(jobId).catch(() => null) : null;
+        const companyId = job?.company_id;
+        const [person, company] = await Promise.all([
+          placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
+          companyId ? getCompany(companyId).catch(() => null) : Promise.resolve(null),
+        ]);
 
-      const invoiceData = mapLoxoToInvoice(
-        placement,
-        job     ?? { id: 0, company_id: 0 },
-        person  ?? { id: 0 },
-        company ?? { id: 0 },
-      );
+        const invoiceData = mapLoxoToInvoice(
+          placement,
+          job     ?? { id: 0, company_id: 0 },
+          person  ?? { id: 0 },
+          company ?? { id: 0 },
+        );
 
-      const draft: Draft = {
-        id:                `loxo_${p.id}`,
-        placementId:       p.id,
-        source:            'loxo_scan',
-        status:            'pending',
-        createdAt:         new Date().toISOString(),
-        candidateFullName: invoiceData.candidateFullName ?? '',
-        institutionName:   invoiceData.institutionName   ?? '',
-        recruiter:         invoiceData.recruiters?.[0]?.name ?? '',
-        officialStartDate: invoiceData.officialStartDate ?? '',
-        invoiceAmount:
-          invoiceData.contractType === 'contingent'
-            ? invoiceData.contingent?.invoiceAmount ?? 0
-            : invoiceData.retained?.invoiceAmount   ?? 0,
-        invoiceData: invoiceData as unknown as Record<string, unknown>,
-      };
-      next.push(draft);
-      byId.set(p.id, draft);
-      created++;
-      toNotify.push({ placementId: p.id, candidate: draft.candidateFullName, institution: draft.institutionName, ref: draft });
-    } else if (
-      existing.source === 'loxo_scan' &&
-      !existing.notifiedAt &&
-      !existing.deleted &&
-      existing.status === 'pending'
-    ) {
-      // We created this draft earlier but the notification hadn't gone out
-      // (e.g. a transient email failure). Retry it — never re-notify
-      // webhook drafts or anything already notified.
-      toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing });
+        const draft: Draft = {
+          id:                `loxo_${p.id}`,
+          placementId:       p.id,
+          source:            'loxo_scan',
+          status:            'pending',
+          createdAt:         new Date().toISOString(),
+          candidateFullName: invoiceData.candidateFullName ?? '',
+          institutionName:   invoiceData.institutionName   ?? '',
+          recruiter:         invoiceData.recruiters?.[0]?.name ?? '',
+          officialStartDate: invoiceData.officialStartDate ?? '',
+          invoiceAmount:
+            invoiceData.contractType === 'contingent'
+              ? invoiceData.contingent?.invoiceAmount ?? 0
+              : invoiceData.retained?.invoiceAmount   ?? 0,
+          invoiceData: invoiceData as unknown as Record<string, unknown>,
+        };
+        next.push(draft);
+        byId.set(p.id, draft);
+        created++;
+        toNotify.push({ placementId: p.id, candidate: draft.candidateFullName, institution: draft.institutionName, ref: draft });
+      } else if (
+        existing.source === 'loxo_scan' &&
+        !existing.notifiedAt &&
+        !existing.deleted &&
+        existing.status === 'pending'
+      ) {
+        // We created this draft earlier but the notification hadn't gone out
+        // (e.g. a transient email failure). Retry it — never re-notify
+        // webhook drafts or anything already notified.
+        toNotify.push({ placementId: p.id, candidate: existing.candidateFullName, institution: existing.institutionName, ref: existing });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[loxo/scan] placement', p.id, 'failed (continuing):', msg);
+      errors.push({ placementId: p.id, error: msg });
     }
+
+    // Pace the loop so back-to-back placements don't trip Loxo's rate limit.
+    await sleep(PLACEMENT_PACING_MS);
   }
 
   let notified = 0;
@@ -199,7 +220,7 @@ async function runScan() {
     await writeLoxoDrafts(next);
   }
 
-  return { ok: true, scanned: recent.length, created, notified };
+  return { ok: true, scanned: recent.length, created, notified, errors };
 }
 
 async function handle(req: NextRequest) {
