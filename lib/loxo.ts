@@ -66,21 +66,43 @@ export interface LoxoAddress     { address_1?: string; city?: string; state?: st
 export interface LoxoCompanyPerson { name?: string; title?: string; email?: string; phone?: string; location?: string; }
 export interface LoxoDynamicField  { name?: string; slug?: string; value?: string | number | boolean; }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Loxo rate-limits aggressively (429). Retry with backoff instead of
+// failing the whole request chain — honor Retry-After when they send it,
+// otherwise back off exponentially (500ms → 1s → 2s), capped at 10s.
+const LOXO_429_RETRIES = 3;
+
 async function loxoGet<T>(path: string): Promise<T> {
   const apiKey = process.env.LOXO_API_KEY;
   if (!apiKey) throw new Error('LOXO_API_KEY is not set in environment variables.');
 
   const url = `${BASE}/${path}`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-    cache: 'no-store',
-  });
 
-  if (!res.ok) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      cache: 'no-store',
+    });
+
+    if (res.ok) return res.json() as Promise<T>;
+
     const err = await res.text().catch(() => res.statusText);
+
+    if (res.status === 429 && attempt < LOXO_429_RETRIES) {
+      const retryAfter = Number(res.headers.get('retry-after'));
+      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 10_000)
+        : 500 * 2 ** attempt;
+      console.warn(`[loxo] 429 on /${path} — retrying in ${waitMs}ms (attempt ${attempt + 1}/${LOXO_429_RETRIES})`);
+      await sleep(waitMs);
+      continue;
+    }
+
     throw new Error(`Loxo GET /${path} → ${res.status}: ${err}`);
   }
-  return res.json() as Promise<T>;
 }
 
 export async function getPlacement(id: number): Promise<LoxoPlacement> {
