@@ -37,7 +37,7 @@ export function mapLoxoToInvoice(
     if (splitOwners.length > 0) recruiterSource = splitOwners;
   }
   inv.recruiters = recruiterSource.slice(0, 3).map((u: any) => ({
-    name:  u?.name ?? [u?.first_name, u?.last_name].filter(Boolean).join(' ') ?? '',
+    name:  u?.name || [u?.first_name, u?.last_name].filter(Boolean).join(' '),
     email: u?.email ?? '',
   })).filter((r: { name: string; email: string }) => r.name || r.email);
 
@@ -74,8 +74,10 @@ export function mapLoxoToInvoice(
   }));
 
   // Candidate
+  // NOTE: || not ?? — Loxo can return full_name as an empty string, and
+  // ?? would keep it instead of falling back to first + last.
   inv.candidateFullName =
-    person.full_name ??
+    person.full_name ||
     `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim();
 
   const personAny = person as unknown as Record<string, any>;

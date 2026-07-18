@@ -164,14 +164,20 @@ async function runScan() {
           company ?? { id: 0 },
         );
 
+        // Loxo quirk: the placement DETAIL record can be missing person_id /
+        // job_id even when the LIST item has the person/company nested right
+        // on it — so if the mapper came up empty, fall back to the list item.
+        const listPersonName  = p.person?.full_name || p.person?.name || '';
+        const listCompanyName = p.job?.company?.name || p.company?.name || '';
+
         const draft: Draft = {
           id:                `loxo_${p.id}`,
           placementId:       p.id,
           source:            'loxo_scan',
           status:            'pending',
           createdAt:         new Date().toISOString(),
-          candidateFullName: invoiceData.candidateFullName ?? '',
-          institutionName:   invoiceData.institutionName   ?? '',
+          candidateFullName: invoiceData.candidateFullName || listPersonName,
+          institutionName:   invoiceData.institutionName   || listCompanyName,
           recruiter:         invoiceData.recruiters?.[0]?.name ?? '',
           officialStartDate: invoiceData.officialStartDate ?? '',
           invoiceAmount:
@@ -238,15 +244,19 @@ async function forceResend(placementId: number) {
   if (draft) {
     candidate   = draft.candidateFullName || '';
     institution = draft.institutionName   || '';
-  } else {
+  }
+
+  // No draft, or the stored draft has a blank name (drafts created before
+  // the name-resolution fix) — pull fresh from Loxo.
+  if (!candidate || !institution) {
     const placement = await getPlacement(placementId); // throws if the ID is wrong
     const [person, job] = await Promise.all([
       placement.person_id ? getPerson(placement.person_id).catch(() => null) : Promise.resolve(null),
       placement.job_id    ? getJob(placement.job_id).catch(() => null)       : Promise.resolve(null),
     ]);
     const company = job?.company_id ? await getCompany(job.company_id).catch(() => null) : null;
-    candidate   = person?.full_name || [person?.first_name, person?.last_name].filter(Boolean).join(' ') || '';
-    institution = company?.name || '';
+    candidate   = candidate   || person?.full_name || [person?.first_name, person?.last_name].filter(Boolean).join(' ');
+    institution = institution || company?.name || '';
   }
 
   await notifyNewPlacement({ placementId, candidate, institution });
