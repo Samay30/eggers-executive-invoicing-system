@@ -1310,6 +1310,34 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       // undo the success. Skipped automatically when there's no start date.
       if (scheduleFollowUps && invoiceForSend.officialStartDate) {
         try {
+          // Build the client stakeholder list for the follow-up reminders.
+          // Prefer the user-entered Client Invoice Information (which now
+          // carries a per-person mailing address); fall back to the extracted
+          // hiring officials. A shared bank mailing address is passed too, so
+          // any stakeholder without their own address can still be mailed care
+          // of the client's office (the recruiter uses this to address the
+          // thank-you envelope straight from the reminder).
+          const cii = invoiceForSend.clientInvoiceInfo;
+          const bankMailingAddress =
+            (cii?.bankHeadquarters?.address || '').trim() ||
+            [invoiceForSend.headquarters?.mailingAddress, invoiceForSend.headquarters?.cityStateZip]
+              .map((s) => (s || '').trim()).filter(Boolean).join(', ');
+
+          const ciiStakeholders = (cii?.hiringContacts || [])
+            .filter((c) => c.name || c.email || c.phone || c.address)
+            .map((c) => ({
+              name: c.name, position: c.position, email: c.email, phone: c.phone,
+              address: (c.address || '').trim(),
+            }));
+
+          const followUpHiring = ciiStakeholders.length > 0
+            ? ciiStakeholders
+            : (invoiceForSend.hiringOfficials || []);
+
+          const followUpAp = invoiceForSend.apContact
+            ? { ...invoiceForSend.apContact, address: (cii?.apBillingContact?.address || '').trim() }
+            : invoiceForSend.apContact;
+
           const fuRes = await fetch('/api/email/follow-ups', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1319,8 +1347,9 @@ function InvoicesContent({ userRole, userName, userUsername }: {
               institutionName:    invoiceForSend.institutionName,
               bankLocationMarket: invoiceForSend.bankLocationMarket,
               officialStartDate:  invoiceForSend.officialStartDate,
-              hiringOfficials:    invoiceForSend.hiringOfficials,
-              apContact:          invoiceForSend.apContact,
+              hiringOfficials:    followUpHiring,
+              apContact:          followUpAp,
+              bankMailingAddress,
               replyTo,
             }),
           });
@@ -1733,6 +1762,7 @@ function CIIContactBlock({ title, contact, onChange, readOnly }: {
       <div className="text-[10px] font-semibold text-[var(--text)]">{title}</div>
       <CIIField label="Name" value={contact.name} readOnly={readOnly} onChange={(v) => onChange({ name: v })} />
       <CIIField label="Position / Title" value={contact.position} readOnly={readOnly} onChange={(v) => onChange({ position: v })} />
+      <CIIField label="Mailing Address (Street, City, State, ZIP)" value={contact.address || ''} readOnly={readOnly} onChange={(v) => onChange({ address: v })} />
       <CIIField label="Email" type="email" value={contact.email} readOnly={readOnly} onChange={(v) => onChange({ email: v })} />
       <CIIField label="Phone" type="tel" value={contact.phone} readOnly={readOnly} onChange={(v) => onChange({ phone: v })} />
       <div>
@@ -1867,6 +1897,7 @@ function ClientInvoiceInfoSection({ value, onChange, readOnly, institutionName, 
           email:     c.email     || src.email,
           phone:     c.phone     || src.phone,
           invoiceCc: c.invoiceCc || src.invoiceCc,
+          address:   c.address   || src.address || '',
         };
       }),
     });

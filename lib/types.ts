@@ -57,6 +57,11 @@ export interface ClientInvoiceContact {
   email:     string;
   phone:     string;
   invoiceCc: YesNo;    // "Invoice CC?"
+  // Physical mailing address (Street, City, State, ZIP) for this stakeholder,
+  // so a recruiter can address a thank-you envelope from the placement
+  // follow-up reminder. Optional for back-compat with invoices/bank-directory
+  // snapshots stored before this field existed.
+  address?:  string;
 }
 
 export interface ClientInvoiceInfo {
@@ -82,7 +87,7 @@ export interface ClientInvoiceInfo {
 }
 
 export function emptyClientInvoiceContact(): ClientInvoiceContact {
-  return { name: '', position: '', email: '', phone: '', invoiceCc: '' };
+  return { name: '', position: '', email: '', phone: '', invoiceCc: '', address: '' };
 }
 
 export function emptyClientInvoiceInfo(): ClientInvoiceInfo {

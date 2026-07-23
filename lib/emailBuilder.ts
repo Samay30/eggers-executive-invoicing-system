@@ -155,6 +155,7 @@ function buildClientInvoiceInfoHtml(inv: PlacementInvoice): string[] {
     out.push(...ciiTable([
       ciiRow('Name', c.name),
       ciiRow('Position / Title', c.position),
+      ciiRow('Address', c.address || ''),
       ciiRow('Email', c.email),
       ciiRow('Phone', c.phone),
       ciiRow('Invoice CC?', yesNoLabel(c.invoiceCc)),
@@ -193,6 +194,7 @@ function buildClientInvoiceInfoText(inv: PlacementInvoice): string[] {
     out.push('', `  Hiring Official / HR Contact ${i + 1}:`);
     if (c.name)     out.push(`    Name:            ${c.name}`);
     if (c.position) out.push(`    Position / Title: ${c.position}`);
+    if (c.address)  out.push(`    Address:         ${c.address}`);
     if (c.email)    out.push(`    Email:           ${c.email}`);
     if (c.phone)    out.push(`    Phone:           ${c.phone}`);
     const cc = yesNoLabel(c.invoiceCc);

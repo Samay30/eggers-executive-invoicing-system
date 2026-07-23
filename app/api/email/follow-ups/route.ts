@@ -31,7 +31,7 @@ import {
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-interface Contact { name?: string; position?: string; email?: string; phone?: string }
+interface Contact { name?: string; position?: string; email?: string; phone?: string; address?: string }
 
 interface Body {
   invoiceId:                    string;
@@ -42,6 +42,10 @@ interface Body {
   officialStartDate?:           string;   // ISO YYYY-MM-DD
   hiringOfficials?:             Contact[];
   apContact?:                   Contact;
+  // Shared client mailing address (bank HQ). Used as the envelope address for
+  // any stakeholder that doesn't have their own address on file, so the
+  // recruiter can still mail the thank-you care of the client's office.
+  bankMailingAddress?:          string;
   thankYouOffsetDays?:          number;    // Adrian thank-you (default 10)
   placementFollowUpOffsetDays?: number;    // Adrian placement follow-up (default thank-you + 90)
   replyTo?:                     string;
@@ -63,8 +67,35 @@ function contactLine(c: Contact): string {
   return who || reach || '';
 }
 
+// Resolve the mailing address for a stakeholder: their own address if set,
+// otherwise the shared bank mailing address (so the envelope can still be
+// addressed care of the client's office).
+function contactAddress(c: Contact, bankMailingAddress: string): string {
+  return (c.address || '').trim() || (bankMailingAddress || '').trim();
+}
+
+// Plain-text block for one stakeholder: the "who (reach)" line, then an
+// indented mailing address line when we have one — ready to copy onto an envelope.
+function contactBlockText(c: Contact, bankMailingAddress: string): string {
+  const head = contactLine(c);
+  const addr = contactAddress(c, bankMailingAddress);
+  return [head, addr ? `    ${addr}` : ''].filter(Boolean).join('\n');
+}
+
+// HTML block for one stakeholder: the "who (reach)" line, then the mailing
+// address on its own muted line beneath it.
+function contactBlockHtml(c: Contact, bankMailingAddress: string): string {
+  const head = escapeHtml(contactLine(c));
+  const addr = contactAddress(c, bankMailingAddress);
+  if (!head && !addr) return '';
+  return [
+    head,
+    addr ? `<span style="color:#6B6B66;">${escapeHtml(addr)}</span>` : '',
+  ].filter(Boolean).join('<br>');
+}
+
 function hasAny(c?: Contact): boolean {
-  return !!c && !!(c.name || c.email || c.phone);
+  return !!c && !!(c.name || c.email || c.phone || c.address);
 }
 
 function posInt(n: unknown, fallback: number): number {
@@ -111,6 +142,7 @@ export async function POST(request: NextRequest) {
   const bank      = (body.institutionName   || 'the client').trim();
   const market    = (body.bankLocationMarket || '').trim();
   const position  = (body.newPosition || '').trim();
+  const bankMailingAddress = (body.bankMailingAddress || '').trim();
 
   const hiring = (body.hiringOfficials || []).filter(hasAny);
   const ap     = hasAny(body.apContact) ? (body.apContact as Contact) : null;
@@ -130,8 +162,10 @@ export async function POST(request: NextRequest) {
       '',
       'A marketing / relationship touch to keep the client warm.',
       '',
-      'Client stakeholders:',
-      stakeholders.length > 0 ? stakeholders.map(contactLine).filter(Boolean).join('\n') : 'On file with the placement.',
+      'Client stakeholders (name, title, and mailing address for the thank-you):',
+      stakeholders.length > 0
+        ? stakeholders.map((c) => contactBlockText(c, bankMailingAddress)).filter(Boolean).join('\n\n')
+        : 'On file with the placement.',
     ].join('\n');
 
     const htmlDescription = [
@@ -139,7 +173,7 @@ export async function POST(request: NextRequest) {
       `<p>Send a thank-you to the client stakeholders at <strong>${escapeHtml(bank)}</strong>${market ? `, ${escapeHtml(market)}` : ''} following the placement of <strong>${escapeHtml(candidate)}</strong>${position ? ` (${escapeHtml(position)})` : ''}.</p>`,
       '<p>A marketing / relationship touch to keep the client warm.</p>',
       stakeholders.length > 0
-        ? `<p><strong>Client stakeholders:</strong><br>${stakeholders.map((c) => escapeHtml(contactLine(c))).filter(Boolean).join('<br>')}</p>`
+        ? `<p><strong>Client stakeholders</strong> (name, title, and mailing address for the thank-you):<br>${stakeholders.map((c) => contactBlockHtml(c, bankMailingAddress)).filter(Boolean).join('<br><br>')}</p>`
         : '<p><strong>Client stakeholders:</strong> on file with the placement.</p>',
       '</div>',
     ].join('\n');
@@ -177,7 +211,9 @@ export async function POST(request: NextRequest) {
       'Check in on how the placement and the client relationship are tracking.',
       '',
       'Client stakeholders:',
-      stakeholders.length > 0 ? stakeholders.map(contactLine).filter(Boolean).join('\n') : 'On file with the placement.',
+      stakeholders.length > 0
+        ? stakeholders.map((c) => contactBlockText(c, bankMailingAddress)).filter(Boolean).join('\n\n')
+        : 'On file with the placement.',
     ].join('\n');
 
     const htmlDescription = [
@@ -185,7 +221,7 @@ export async function POST(request: NextRequest) {
       `<p>Follow up on the placement of <strong>${escapeHtml(candidate)}</strong>${position ? ` (${escapeHtml(position)})` : ''} at <strong>${escapeHtml(bank)}</strong>${market ? `, ${escapeHtml(market)}` : ''} — roughly 90 days after the thank-you.</p>`,
       '<p>Check in on how the placement and the client relationship are tracking.</p>',
       stakeholders.length > 0
-        ? `<p><strong>Client stakeholders:</strong><br>${stakeholders.map((c) => escapeHtml(contactLine(c))).filter(Boolean).join('<br>')}</p>`
+        ? `<p><strong>Client stakeholders:</strong><br>${stakeholders.map((c) => contactBlockHtml(c, bankMailingAddress)).filter(Boolean).join('<br><br>')}</p>`
         : '<p><strong>Client stakeholders:</strong> on file with the placement.</p>',
       '</div>',
     ].join('\n');
