@@ -5,6 +5,7 @@
 // Approver (Adrian): review → approve and send
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import type { RefObject } from 'react';
 import * as XLSX from 'xlsx';
 import { PlacementInvoice, RecruiterCommission, emptyInvoice, ClientInvoiceInfo, ClientInvoiceContact, emptyClientInvoiceInfo, YesNo, BankRecord } from '@/lib/types';
 import { OneDriveFile } from '@/lib/graph';
@@ -400,6 +401,10 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const [editableHtml, setEditableHtml]   = useState<string>('');
   const [isEditingPreview, setIsEditingPreview] = useState(false);
   const userHasEdited = useRef(false);
+  // Live handle on the contentEditable preview node. Submit and send read
+  // straight off it so an edit that's still in progress (the user typed in the
+  // preview but never pressed "Done editing") is captured instead of dropped.
+  const previewEditorRef = useRef<HTMLDivElement>(null);
 
   // OneDrive
   const [oneDriveFiles, setOneDriveFiles]       = useState<OneDriveFile[]>([]);
@@ -524,6 +529,24 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       setEditableHtml(email.htmlBody);
     }
   }, [email?.htmlBody, isEditingPreview]);
+
+  // Returns the HTML that is on screen in the preview right now, committing any
+  // in-progress contentEditable changes first. This is the single source of
+  // truth for what gets emailed: what the preview shows is what goes out.
+  // Called by both submit and approve-and-send.
+  const flushPreviewEdits = useCallback((): string => {
+    const node = previewEditorRef.current;
+    if (isEditingPreview && node) {
+      const pending = node.innerHTML;
+      if (pending && pending.trim()) {
+        userHasEdited.current = true;
+        setEditableHtml(pending);
+        setIsEditingPreview(false);
+        return pending;
+      }
+    }
+    return editableHtml;
+  }, [isEditingPreview, editableHtml]);
 
   // ── Data loading ──────────────────────────────────────────────────
   const loadOneDriveFiles = useCallback(async () => {
@@ -1200,10 +1223,13 @@ function InvoicesContent({ userRole, userName, userUsername }: {
   const confirmSubmit = useCallback(async () => {
     if (!activeInvoice) return;
     setSubmitModalOpen(false); setSubmitting(true);
+    // Snapshot the preview exactly as it looks right now, including edits the
+    // user hasn't committed with "Done editing" yet.
+    const finalHtml = flushPreviewEdits();
     const updated: PlacementInvoice = {
       ...activeInvoice, status: 'submitted',
       ...(commissions.length > 0 ? { commissions } as any : {}),
-      ...(userHasEdited.current ? { overrideHtml: editableHtml } as any : {}),
+      ...(userHasEdited.current ? { overrideHtml: finalHtml } as any : {}),
     };
     setActiveInvoice(updated);
     setInvoices((prev) => prev.map((i) => (i.id === activeInvoice.id ? updated : i)));
@@ -1247,7 +1273,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
       showToast('Invoice submitted. Adrian has been notified.', 'success');
     } catch { showToast('Submitted (notification may not have sent)', 'error'); }
     finally { setSubmitting(false); }
-  }, [activeInvoice, commissions, editableHtml, activeLoxoId, activeLoxoPlacementId, userName, showToast]);
+  }, [activeInvoice, commissions, flushPreviewEdits, activeLoxoId, activeLoxoPlacementId, userName, showToast]);
 
   // ── Approve + send ────────────────────────────────────────────────
   const handleApprove = useCallback(() => {
@@ -1262,11 +1288,21 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     setModalOpen(false); setSending(true);
     let followUpFailed = false;
     try {
+      // What's on screen wins. Commit any in-progress edit, then take the live
+      // preview HTML in preference to the snapshot saved at submit time. The
+      // snapshot used to win here, so every edit made after submitting (or
+      // after re-opening for a resend) was silently discarded and the stale
+      // pre-edit body went out in the email instead.
+      const htmlContent   = flushPreviewEdits()
+        || (activeInvoice as any).overrideHtml
+        || email.htmlBody;
       const invoiceForSend: PlacementInvoice = {
         ...activeInvoice, status: 'approved',
         approvedAt: new Date().toISOString(), approvedBy: userUsername,
+        // Persist what actually went out, so a later re-open or resend starts
+        // from the sent body rather than the older snapshot.
+        ...(userHasEdited.current ? { overrideHtml: htmlContent } as any : {}),
       };
-      const htmlContent   = (activeInvoice as any).overrideHtml || editableHtml;
       const replyTo       = activeInvoice.recruiters[0]?.email || email.toEmail;
       const calAmount     = getInvoiceAmount(invoiceForSend);
 
@@ -1412,7 +1448,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
     } catch (err: any) {
       showToast(err?.text || err?.message || 'Send failed', 'error');
     } finally { setSending(false); setResendMode(false); }
-  }, [activeInvoice, email, editableHtml, extraCc, excludedRecipients, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, scheduleFollowUps, showToast, appendLogEntry]);
+  }, [activeInvoice, email, flushPreviewEdits, extraCc, excludedRecipients, activeOneDriveId, activeLoxoId, activeLoxoPlacementId, userUsername, commissions, resendMode, scheduleFollowUps, showToast, appendLogEntry]);
 
   const invoiceStatus = (activeInvoice?.status as string) || 'draft';
   const isLoxoSource  = !!(activeLoxoId || activeLoxoPlacementId);
@@ -1508,6 +1544,7 @@ function InvoicesContent({ userRole, userName, userUsername }: {
               onMarkEdited={() => { userHasEdited.current = true; }}
               canEdit={isSubmitter ? invoiceStatus === 'draft' : isApprover && (invoiceStatus !== 'approved' || resendMode)}
               isLoxoSource={isLoxoSource}
+              editorRef={previewEditorRef}
             />
           )}
         </main>
@@ -2510,14 +2547,15 @@ function EmptyState({ onPickFile, isSubmitter, pendingLoxoCount, loxoPlacementsC
 }
 
 // ── Preview panel ─────────────────────────────────────────────────────
-function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEditing, onToggleEdit, onMarkEdited, canEdit, isLoxoSource }: {
+function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEditing, onToggleEdit, onMarkEdited, canEdit, isLoxoSource, editorRef }: {
   invoice: PlacementInvoice; email: ReturnType<typeof buildEmail> | null;
   editableHtml: string; onEditableHtmlChange: (v: string) => void;
   isEditing: boolean; onToggleEdit: () => void; onMarkEdited: () => void;
   canEdit: boolean; isLoxoSource: boolean;
+  editorRef: RefObject<HTMLDivElement>;
 }) {
-  if (!email) return null;
-  const editableRef = useRef<HTMLDivElement>(null);
+  // Owned by the parent so submit/send can read pending edits off the node.
+  const editableRef = editorRef;
 
   function handleToggleEdit() {
     if (!isEditing) { onToggleEdit(); }
@@ -2526,6 +2564,7 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
       onToggleEdit();
     }
   }
+
   useEffect(() => {
     if (isEditing && editableRef.current) {
       editableRef.current.innerHTML = editableHtml || email?.htmlBody || '';
@@ -2533,6 +2572,8 @@ function PreviewPanel({ invoice, email, editableHtml, onEditableHtmlChange, isEd
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEditing]);
+
+  if (!email) return null;
 
   return (
     <div className="p-5">
